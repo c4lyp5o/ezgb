@@ -38,6 +38,9 @@ struct Pulse {
     sweep_down: bool,
     sweep_shadow: u16,
     sweep_enabled: bool,
+    /// Set once a sweep calculation has used subtract mode since the last
+    /// trigger: clearing sweep_down afterwards disables the channel.
+    sweep_neg_used: bool,
     /// High-pass "zombie" is not modelled.
     length_on: bool,
 }
@@ -256,9 +259,19 @@ impl Apu {
         match a {
             0x10 => {
                 self.nr10 = value;
-                self.ch1.sweep_period = (value >> 4) & 7;
-                self.ch1.sweep_down = value & 0x08 != 0;
+                let pace = (value >> 4) & 7;
+                let down = value & 0x08 != 0;
+                // Clearing the direction bit after a subtract calculation
+                // since the last trigger disables the channel at once.
+                if self.ch1.sweep_neg_used && self.ch1.sweep_down && !down {
+                    self.ch1.enabled = false;
+                }
+                self.ch1.sweep_period = pace;
+                self.ch1.sweep_down = down;
                 self.ch1.sweep_shift = value & 7;
+                if pace == 0 {
+                    self.ch1.sweep_enabled = false;
+                }
             }
             0x11 => {
                 self.nr11 = value;
@@ -278,7 +291,8 @@ impl Apu {
                 self.ch1.freq = ((value as u16 & 7) << 8) | self.nr13 as u16;
                 let was_on = self.ch1.length_on;
                 self.ch1.length_on = value & 0x40 != 0;
-                self.extra_length_clock(0, was_on, self.ch1.length_on);
+                let trigger = value & 0x80 != 0;
+                self.extra_length_clock(0, was_on, self.ch1.length_on, trigger);
                 if value & 0x80 != 0 {
                     self.trigger_pulse1();
                 }
@@ -301,7 +315,8 @@ impl Apu {
                 self.ch2.freq = ((value as u16 & 7) << 8) | self.nr23 as u16;
                 let was_on = self.ch2.length_on;
                 self.ch2.length_on = value & 0x40 != 0;
-                self.extra_length_clock(1, was_on, self.ch2.length_on);
+                let trigger = value & 0x80 != 0;
+                self.extra_length_clock(1, was_on, self.ch2.length_on, trigger);
                 if value & 0x80 != 0 {
                     self.trigger_pulse2();
                 }
@@ -329,7 +344,8 @@ impl Apu {
                 self.ch3.freq = ((value as u16 & 7) << 8) | self.nr33 as u16;
                 let was_on = self.ch3.length_on;
                 self.ch3.length_on = value & 0x40 != 0;
-                self.extra_length_clock(2, was_on, self.ch3.length_on);
+                let trigger = value & 0x80 != 0;
+                self.extra_length_clock(2, was_on, self.ch3.length_on, trigger);
                 if value & 0x80 != 0 {
                     self.trigger_wave();
                 }
@@ -355,7 +371,8 @@ impl Apu {
                 self.nr44 = value;
                 let was_on = self.ch4.length_on;
                 self.ch4.length_on = value & 0x40 != 0;
-                self.extra_length_clock(3, was_on, self.ch4.length_on);
+                let trigger = value & 0x80 != 0;
+                self.extra_length_clock(3, was_on, self.ch4.length_on, trigger);
                 if value & 0x80 != 0 {
                     self.trigger_noise();
                 }
@@ -379,40 +396,84 @@ impl Apu {
         }
     }
 
-    /// The hardware's extra length clocking: setting a channel's length-enable
-    /// bit (0→1) clocks its length timer once more when the frame sequencer
-    /// is not about to clock length itself.
-    fn extra_length_clock(&mut self, chan: u8, was_on: bool, now_on: bool) {
+    /// Extra length clocking (Pan Docs, "Obscure Behavior"): writing NRx4
+    /// with the length-enable bit going 0→1 clocks the length timer once
+    /// when the DIV-APU's next step is not a length step (fs_step odd). If
+    /// that makes the length zero and the write did not also trigger, the
+    /// channel is disabled.
+    fn extra_length_clock(&mut self, chan: u8, was_on: bool, now_on: bool, trigger: bool) {
         if was_on || !now_on {
             return;
         }
         if self.fs_step & 1 == 0 {
             return;
         }
-        self.clock_length(chan);
+        if !self.length_is_nonzero(chan) {
+            return;
+        }
+        let now_zero = self.dec_length(chan);
+        if now_zero && !trigger {
+            self.set_enabled(chan, false);
+        }
     }
 
-    fn clock_length(&mut self, chan: u8) {
-        let (len, on, enabled) = match chan {
-            0 => (&mut self.ch1.length, self.ch1.length_on, &mut self.ch1.enabled),
-            1 => (&mut self.ch2.length, self.ch2.length_on, &mut self.ch2.enabled),
-            2 => (&mut self.ch3.length, self.ch3.length_on, &mut self.ch3.enabled),
-            _ => (&mut self.ch4.length, self.ch4.length_on, &mut self.ch4.enabled),
+    fn length_is_nonzero(&self, chan: u8) -> bool {
+        match chan {
+            0 => self.ch1.length != 0,
+            1 => self.ch2.length != 0,
+            2 => self.ch3.length != 0,
+            _ => self.ch4.length != 0,
+        }
+    }
+
+    /// Decrement a channel's length; true when it reached zero.
+    fn dec_length(&mut self, chan: u8) -> bool {
+        let len = match chan {
+            0 => &mut self.ch1.length,
+            1 => &mut self.ch2.length,
+            2 => &mut self.ch3.length,
+            _ => &mut self.ch4.length,
         };
-        if on && *len > 0 {
+        if *len > 0 {
             *len -= 1;
-            if *len == 0 {
-                *enabled = false;
-            }
+        }
+        *len == 0
+    }
+
+    fn set_enabled(&mut self, chan: u8, on: bool) {
+        match chan {
+            0 => self.ch1.enabled = on,
+            1 => self.ch2.enabled = on,
+            2 => self.ch3.enabled = on,
+            _ => self.ch4.enabled = on,
+        }
+    }
+
+    /// A trigger on a channel whose length is zero reloads it to the maximum
+    /// (64, or 256 for wave). When the DIV-APU's next step does not clock
+    /// length and length is enabled, the hardware loads max-1 instead.
+    fn trigger_length(&mut self, chan: u8, max: u16) {
+        let len = match chan {
+            0 => &mut self.ch1.length,
+            1 => &mut self.ch2.length,
+            2 => &mut self.ch3.length,
+            _ => &mut self.ch4.length,
+        };
+        let on = match chan {
+            0 => self.ch1.length_on,
+            1 => self.ch2.length_on,
+            2 => self.ch3.length_on,
+            _ => self.ch4.length_on,
+        };
+        if *len == 0 {
+            *len = if on && self.fs_step & 1 != 0 { max - 1 } else { max };
         }
     }
 
     fn trigger_pulse1(&mut self) {
+        self.trigger_length(0, 64);
         let c = &mut self.ch1;
         c.enabled = c.dac;
-        if c.length == 0 {
-            c.length = 64;
-        }
         c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 4 * T2) << 16;
         c.duty_pos = 0;
         c.vol = self.nr12 >> 4;
@@ -422,16 +483,19 @@ impl Apu {
         c.sweep_shadow = c.freq;
         c.sweep_timer = if c.sweep_period == 0 { 8 } else { c.sweep_period };
         c.sweep_enabled = c.sweep_period != 0 || c.sweep_shift != 0;
+        c.sweep_neg_used = false;
         if c.sweep_shift != 0 {
-            self.sweep_calc();
+            let next = self.sweep_calc();
+            if next <= 2047 {
+                self.ch1.sweep_shadow = next;
+                self.ch1.freq = next;
+            }
         }
     }
     fn trigger_pulse2(&mut self) {
+        self.trigger_length(1, 64);
         let c = &mut self.ch2;
         c.enabled = c.dac;
-        if c.length == 0 {
-            c.length = 64;
-        }
         c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 4 * T2) << 16;
         c.duty_pos = 0;
         c.vol = self.nr22 >> 4;
@@ -440,11 +504,9 @@ impl Apu {
         c.env_timer = if c.env_period == 0 { 8 } else { c.env_period };
     }
     fn trigger_wave(&mut self) {
+        self.trigger_length(2, 256);
         let c = &mut self.ch3;
         c.enabled = c.dac;
-        if c.length == 0 {
-            c.length = 256;
-        }
         c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 2 * T2) << 16;
         c.pos = 0;
         c.playing = true;
@@ -452,11 +514,9 @@ impl Apu {
     }
     fn trigger_noise(&mut self) {
         let period = self.noise_period() as u64;
+        self.trigger_length(3, 64);
         let c = &mut self.ch4;
         c.enabled = c.dac;
-        if c.length == 0 {
-            c.length = 64;
-        }
         c.lfsr = 0x7fff;
         c.timer = period << 16;
         c.vol = self.nr42 >> 4;
@@ -481,10 +541,15 @@ impl Apu {
 
     /// Compute the next shadow frequency for the sweep, disabling the channel
     /// when it overflows past 2047.
+    /// One sweep frequency calculation on the shadow register: new = shadow
+    /// +/- (shadow >> shift). Addition overflow (> 2047) disables the
+    /// channel. Subtraction can underflow in two's complement; a value
+    /// above 2047 disables the channel too.
     fn sweep_calc(&mut self) -> u16 {
         let c = &mut self.ch1;
         let delta = c.sweep_shadow >> c.sweep_shift;
         let next = if c.sweep_down {
+            c.sweep_neg_used = true;
             c.sweep_shadow.wrapping_sub(delta)
         } else {
             c.sweep_shadow.wrapping_add(delta)
@@ -571,27 +636,27 @@ impl Apu {
     }
 
     fn clock_sweep(&mut self) {
-        if !self.ch1.sweep_enabled {
-            return;
-        }
+        // The sweep timer keeps counting down whether or not the enabled
+        // flag is set (writing period 0 only disables the calculation).
         if self.ch1.sweep_timer > 0 {
             self.ch1.sweep_timer -= 1;
         }
-        if self.ch1.sweep_timer == 0 {
-            self.ch1.sweep_timer = if self.ch1.sweep_period == 0 { 8 } else { self.ch1.sweep_period };
-            if self.ch1.sweep_period != 0 && self.ch1.sweep_shift != 0 && self.ch1.enabled {
-                let next = self.sweep_calc();
-                if next <= 2047 && self.ch1.sweep_shift != 0 {
-                    self.ch1.sweep_shadow = next;
-                    self.ch1.freq = next;
-                    self.ch1.timer = ((2048u16.wrapping_sub(next)) as u64 * 4 * T2) << 16;
-                    // A second calculation can also disable the channel.
-                    let _ = self.sweep_calc();
-                }
-            }
+        if self.ch1.sweep_timer > 0 {
+            return;
         }
-        if self.ch1.sweep_shift == 0 && !self.ch1.sweep_down {
-            self.ch1.sweep_enabled = false;
+        self.ch1.sweep_timer = if self.ch1.sweep_period == 0 { 8 } else { self.ch1.sweep_period };
+        if !self.ch1.sweep_enabled || self.ch1.sweep_period == 0 {
+            return;
+        }
+        // A calculation runs on every sweep clock: the overflow check applies
+        // even when the individual step is zero (it just never writes back).
+        let next = self.sweep_calc();
+        if next <= 2047 && self.ch1.sweep_shift != 0 {
+            self.ch1.sweep_shadow = next;
+            self.ch1.freq = next;
+            self.ch1.timer = ((2048u16.wrapping_sub(next)) as u64 * 4 * T2) << 16;
+            // A second calculation can also disable the channel.
+            let _ = self.sweep_calc();
         }
     }
 
@@ -778,6 +843,7 @@ impl Apu {
             w.bool(c.sweep_down);
             w.u16(c.sweep_shadow);
             w.bool(c.sweep_enabled);
+            w.bool(c.sweep_neg_used);
             w.bool(c.length_on);
         }
         let c = &self.ch3;
@@ -852,6 +918,7 @@ impl Apu {
             c.sweep_down = r.bool()?;
             c.sweep_shadow = r.u16()?;
             c.sweep_enabled = r.bool()?;
+            c.sweep_neg_used = r.bool()?;
             c.length_on = r.bool()?;
         }
         let c = &mut self.ch3;
