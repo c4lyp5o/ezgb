@@ -1092,7 +1092,9 @@ impl Arm7 {
     fn exec_thumb(&mut self, bus: &mut impl ArmBus, instr: u32) {
         match instr >> 12 {
             0x0 | 0x1 => {
-                if instr & 0x0800 == 0 {
+                // Format 1 is bits 15-11 = 000xx (LSL/LSR/ASR by imm5);
+                // Format 2 (add/sub) is bits 15-11 = 00011.
+                if (instr >> 11) & 3 != 3 {
                     // Format 1: move shifted register (LSL/LSR/ASR #imm5)
                     let sh = (instr >> 11) & 3;
                     let amount = (instr >> 6) & 0x1f;
@@ -1296,20 +1298,27 @@ impl Arm7 {
                         self.r[rd] = bus.read8(addr) as i8 as i32 as u32;
                     }
                     4 => {
-                        // LDR
-                        self.r[rd] = bus.read32(addr & !3);
+                        // LDR: misaligned word loads rotate right by 8*(addr&3).
+                        let mut v = bus.read32(addr & !3);
+                        if (addr & 3) != 0 { v = v.rotate_right(((addr & 3) * 8) as u32); }
+                        self.r[rd] = v;
                     }
                     5 => {
-                        // LDRH
-                        self.r[rd] = bus.read16(addr & !1) as u32;
+                        // LDRH: bit0 misalignment rotates right by 8.
+                        let v = bus.read16(addr & !1) as u32;
+                        self.r[rd] = if addr & 1 != 0 { v.rotate_right(8) } else { v };
                     }
                     6 => {
                         // LDRB
                         self.r[rd] = bus.read8(addr) as u32;
                     }
                     _ => {
-                        // LDSH (sign-extend)
-                        self.r[rd] = bus.read16(addr & !1) as i16 as i32 as u32;
+                        // LDSH (sign-extend); misaligned behaves like LDSB.
+                        if addr & 1 != 0 {
+                            self.r[rd] = bus.read8(addr) as i8 as i32 as u32;
+                        } else {
+                            self.r[rd] = bus.read16(addr) as i16 as i32 as u32;
+                        }
                     }
                 }
             }
@@ -1323,7 +1332,14 @@ impl Arm7 {
                 let off = if byte { imm5 } else { imm5 * 4 };
                 let addr = self.r[rb].wrapping_add(off);
                 if load {
-                    self.r[rd] = if byte { bus.read8(addr) as u32 } else { bus.read32(addr & !3) };
+                    self.r[rd] = if byte {
+                        bus.read8(addr) as u32
+                    } else {
+                        // Thumb word load: misaligned reads rotate right.
+                        let mut v = bus.read32(addr & !3);
+                        if (addr & 3) != 0 { v = v.rotate_right(((addr & 3) * 8) as u32); }
+                        v
+                    };
                 } else if byte {
                     bus.write8(addr, self.r[rd] as u8);
                 } else {
@@ -1338,7 +1354,9 @@ impl Arm7 {
                 let rd = (instr & 7) as usize;
                 let addr = self.r[rb].wrapping_add(imm5 * 2);
                 if load {
-                    self.r[rd] = bus.read16(addr & !1) as u32;
+                    let v = bus.read16(addr & !1) as u32;
+                    // Thumb halfword load: bit0 misalignment rotates right by 8.
+                    self.r[rd] = if addr & 1 != 0 { v.rotate_right(8) } else { v };
                 } else {
                     bus.write16(addr & !1, self.r[rd] as u16);
                 }
@@ -1349,7 +1367,9 @@ impl Arm7 {
                 let rd = ((instr >> 8) & 7) as usize;
                 let addr = self.r[13].wrapping_add((instr & 0xff) * 4);
                 if load {
-                    self.r[rd] = bus.read32(addr & !3);
+                    let mut v = bus.read32(addr & !3);
+                    if (addr & 3) != 0 { v = v.rotate_right(((addr & 3) * 8) as u32); }
+                    self.r[rd] = v;
                 } else {
                     bus.write32(addr & !3, self.r[rd]);
                 }
@@ -1420,7 +1440,8 @@ impl Arm7 {
                         self.r[rb] = self.r[rb].wrapping_add(0x40);
                         self.branch(v);
                     } else {
-                        bus.write32(addr & !3, self.r[15]);
+                        // Thumb STM of PC stores the instruction address + 6.
+                        bus.write32(addr & !3, self.r[15].wrapping_add(4));
                         self.r[rb] = self.r[rb].wrapping_add(0x40);
                     }
                     return;
@@ -1440,13 +1461,23 @@ impl Arm7 {
                     }
                     self.r[rb] = new_rb.unwrap_or(addr);
                 } else {
+                    // Same ARMv4 base-in-rlist rule as ARM STM: the OLD base
+                    // if it's the first entry, else the NEW base.
+                    let new_base = self.r[rb].wrapping_add(rlist.count_ones() * 4);
+                    let base_in_list = rlist & (1 << rb) != 0;
+                    let first_in_list = base_in_list && (rlist & ((1 << rb) - 1)) == 0;
                     for reg in 0..8 {
                         if rlist & (1 << reg) != 0 {
-                            bus.write32(addr & !3, self.r[reg]);
+                            let v = if reg == rb && base_in_list && !first_in_list {
+                                new_base
+                            } else {
+                                self.r[reg]
+                            };
+                            bus.write32(addr & !3, v);
                             addr = addr.wrapping_add(4);
                         }
                     }
-                    self.r[rb] = addr;
+                    self.r[rb] = new_base;
                 }
             }
             0xd => {
