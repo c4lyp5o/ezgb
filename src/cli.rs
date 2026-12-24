@@ -19,6 +19,8 @@ OPTIONS:
     --load-state <PATH> Resume from a snapshot instead of booting from reset
     --save-ram <PATH>   Save battery-backed cartridge RAM at exit
     --load-ram <PATH>   Load battery-backed cartridge RAM before reset
+    --cheat <CODE>      Use a cheat code, 01FF16D0 (GameShark) or 0A1-B9F
+                        (Game Genie). Can be given again
     --system <SYS>      Force the console: dmg, cgb or auto (default: auto,
                         from the cartridge header)
     --ui                Open the launcher (requires a `--features window` build)
@@ -51,6 +53,7 @@ pub struct Options {
     pub load_state: Option<PathBuf>,
     pub save_ram: Option<PathBuf>,
     pub load_ram: Option<PathBuf>,
+    pub cheats: crate::cheat::Cheats,
     pub system: System,
     pub ui: bool,
     pub window: bool,
@@ -72,6 +75,7 @@ impl Options {
             load_state: None,
             save_ram: None,
             load_ram: None,
+            cheats: crate::cheat::Cheats::default(),
             system: System::Auto,
             ui: false,
             window: false,
@@ -105,6 +109,10 @@ impl Options {
                 "--load-state" => o.load_state = Some(PathBuf::from(next(&mut it, "--load-state")?)),
                 "--save-ram" => o.save_ram = Some(PathBuf::from(next(&mut it, "--save-ram")?)),
                 "--load-ram" => o.load_ram = Some(PathBuf::from(next(&mut it, "--load-ram")?)),
+                "--cheat" => {
+                    let code = next(&mut it, "--cheat")?;
+                    o.cheats.add(&code, "").map_err(|e| format!("--cheat {code}: {e}"))?;
+                }
                 "--system" => {
                     o.system = match next(&mut it, "--system")?.as_str() {
                         "auto" => System::Auto,

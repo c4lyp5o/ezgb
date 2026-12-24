@@ -16,6 +16,8 @@ not come with any.
   slow parts.
 - **Keeps your progress.** In-game saves are kept as you play. Save states
   freeze the game at any moment.
+- **Cheats.** Takes GameShark codes (`01FF16D0`) and Game Genie codes
+  (`0A1-B9F`).
 - **Rewinds.** Hold a key to go back up to 15 seconds.
 - **Picture filters.** Sharp pixels, smoothed pixel art (Scale2x, xBR), AMD
   FSR 1, an old TV (CRT) or a composite cable (NTSC).
@@ -136,6 +138,27 @@ fast, and comes back at normal speed. Each game starts at normal speed.
   choose **Save state**. **Load state** goes back to it. There are four slots
   per game; F5 and F9 use slot 1.
 
+## Use cheat codes
+
+ezgb takes GameShark codes (`01FF16D0`: type `01`, then the byte, then the
+address low byte first) and Game Genie codes (`0A1-B9F`, or the nine-digit
+`DD2-103-ACB` with a compare byte). Look for codes for your exact game: a
+Japanese or European version often needs other ones.
+
+1. Open the menu and choose **Cheats...**, then **Add a code...**.
+2. Type the code. If a cheat has several codes, put a `+` between them.
+3. Give it a name if you like, after a space: `01FF16D0 Infinite lives`.
+4. Press **Enter**.
+
+You should see it in the list with an `[x]`: it is on. Choose it to switch it
+off or on. **Remove a code...** deletes one. Each game keeps its own list, in
+`~/.config/ezgb/cheats/`.
+
+On the command line, give `--cheat` for each code.
+
+A cheat can break a game, or end up in its save. Save a state first. If the
+game misbehaves, switch the cheat off and load that state.
+
 ## Change the picture
 
 Open the menu and choose **Filter**, or press **F2**.
@@ -158,6 +181,7 @@ Filters look best at a large **Window size**.
 | Settings | `%LOCALAPPDATA%\ezgb\ui.conf` | `~/.config/ezgb/ui.conf` |
 | In-game saves | `%LOCALAPPDATA%\ezgb\saves\` | `~/.config/ezgb/saves/` |
 | Save states | `%LOCALAPPDATA%\ezgb\states\` | `~/.config/ezgb/states/` |
+| Cheats | `%LOCALAPPDATA%\ezgb\cheats\` | `~/.config/ezgb/cheats/` |
 | Screenshots | `%LOCALAPPDATA%\ezgb\screens\` | `~/.config/ezgb/screens/` |
 
 ## Not working?

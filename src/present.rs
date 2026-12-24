@@ -3,19 +3,23 @@
 #[cfg(feature = "window")]
 use crate::frame::{HEIGHT, WIDTH};
 use crate::machine::Machine;
+use crate::video::Filter;
 
-/// Run `frames` frames in a window, capped at `fps` (0 = no cap).
+/// Run `frames` frames in a window, capped at `fps` (0 = no cap), shown
+/// through `filter`.
 pub fn run_window(
     machine: &mut Machine,
     frames: u64,
     scale: u32,
     fps: f64,
+    filter: Filter,
 ) -> Result<(), String> {
     #[cfg(feature = "window")]
     {
         use std::time::{Duration, Instant};
-        let w = WIDTH * scale as usize;
-        let h = HEIGHT * scale as usize;
+        let factor = scale as usize;
+        let w = WIDTH * factor;
+        let h = HEIGHT * factor;
         let mut window = minifb::Window::new(
             &format!("ezgb {}", env!("CARGO_PKG_VERSION")),
             w,
@@ -30,6 +34,7 @@ pub fn run_window(
         window.set_target_fps(0);
 
         let mut pixels = vec![0u32; w * h];
+        let mut scaler = crate::video::Scaler::new(filter);
         let period = if fps > 0.0 { Some(Duration::from_secs_f64(1.0 / fps)) } else { None };
         let mut next = Instant::now();
         let mut done = 0u64;
@@ -63,16 +68,11 @@ pub fn run_window(
             let packed = machine.frame();
             let fw = machine.frame_width();
             let fh = packed.len() / fw;
-            for y in 0..fh {
-                for sy in 0..scale as usize {
-                    let row = (y * scale as usize + sy) * w;
-                    for x in 0..fw {
-                        let p = packed[y * fw + x];
-                        for sx in 0..scale as usize {
-                            pixels[row + x * scale as usize + sx] = p;
-                        }
-                    }
-                }
+            if factor == 1 && filter == Filter::Nearest {
+                pixels.copy_from_slice(&packed[..w * h]);
+            } else {
+                let out = scaler.run(packed, fw, fh, factor);
+                pixels.copy_from_slice(&out[..w * h]);
             }
             window
                 .update_with_buffer(&pixels, w, h)
@@ -82,7 +82,7 @@ pub fn run_window(
     }
     #[cfg(not(feature = "window"))]
     {
-        let _ = (machine, frames, scale, fps);
+        let _ = (machine, frames, scale, fps, filter);
         Err("this build has no window support; rebuild with `--features window`".into())
     }
 }

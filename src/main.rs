@@ -23,8 +23,13 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let opts = Options::parse(std::env::args().skip(1))?;
-    if opts.ui {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // A window build with no arguments (a double-click) opens the launcher.
+    let bare = args.is_empty() && cfg!(feature = "window");
+    let opts = Options::parse(args)?;
+    if opts.ui || bare {
+        #[cfg(all(windows, feature = "window"))]
+        hide_own_console();
         #[cfg(feature = "window")]
         return ezgb::ui::app::run(opts.rom.as_deref().map(PathBuf::from));
         #[cfg(not(feature = "window"))]
@@ -71,7 +76,12 @@ fn run_gb(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), Str
         );
     }
 
+    if let Some(path) = &opts.load_ram {
+        cart.load_battery(path).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
+    }
+
     let mut machine = Machine::new(cart);
+    machine.set_cheats(&opts.cheats.codes());
     machine.reset();
 
     if let Some(path) = &opts.load_state {
@@ -85,7 +95,7 @@ fn run_gb(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), Str
 
     if opts.window {
         let fps = opts.fps.unwrap_or(ezgb::pace::GB_FPS);
-        ezgb::present::run_window(&mut machine, opts.frames, opts.scale, fps)?;
+        ezgb::present::run_window(&mut machine, opts.frames, opts.scale, fps, opts.filter)?;
         return Ok(());
     }
 
@@ -111,7 +121,7 @@ fn run_gb(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), Str
             machine.frame_width(),
             machine.frames_run,
         );
-        frame.write_png(path, opts.dump_scale)?;
+        frame.write_filtered_png(path, opts.dump_scale, opts.filter)?;
         if !opts.quiet {
             eprintln!("ezgb: wrote {}", path.display());
         }
@@ -151,7 +161,23 @@ fn run_gb(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), Str
 }
 
 fn run_gba(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let cart = GbaCart::from_image(bytes);
+    if !opts.cheats.codes().is_empty() {
+        return Err("cheat codes are Game Boy only so far".into());
+    }
+    let mut cart = GbaCart::from_image(bytes);
+    if let Some(path) = &opts.load_ram {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if data.len() != cart.sram.len() {
+            return Err(format!(
+                "{} is {} bytes; this game's save is {}",
+                path.display(),
+                data.len(),
+                cart.sram.len()
+            ));
+        }
+        cart.sram.copy_from_slice(&data);
+    }
     if !opts.quiet {
         eprintln!(
             "ezgb: {} (GBA {}, {} bytes ROM, {} byte save)",
@@ -176,7 +202,7 @@ fn run_gba(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), St
     }
     if let Some(path) = &opts.dump {
         let frame = Frame::from_pixels(gba.frame_packed(), gba.frame_width(), gba.frames_run);
-        frame.write_png(path, opts.dump_scale)?;
+        frame.write_filtered_png(path, opts.dump_scale, opts.filter)?;
         if !opts.quiet {
             eprintln!("ezgb: wrote {}", path.display());
         }
@@ -220,4 +246,21 @@ fn write_wav(path: &std::path::Path, samples: &[i16]) -> Result<(), String> {
         out.extend_from_slice(&s.to_le_bytes());
     }
     std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Double-clicking the exe in Explorer gives it a console window; drop it so
+/// only the launcher shows.
+#[cfg(all(windows, feature = "window"))]
+fn hide_own_console() {
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut ids = [0u32; 2];
+    // SAFETY: plain kernel32 calls; the buffer holds `count` entries.
+    unsafe {
+        if GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
 }

@@ -7,6 +7,7 @@
 
 use crate::apu::Apu;
 use crate::cartridge::Cartridge;
+use crate::cheat::Code;
 use crate::cpu::{Bus, Cpu};
 use crate::ppu::{Mode, Ppu, DOTS_PER_LINE, LINES_PER_FRAME, SCREEN_H, SCREEN_W, VBLANK_LINE};
 use crate::state::{Reader, Writer};
@@ -73,6 +74,9 @@ pub struct Machine {
     pub serial_out: Vec<u8>,
     /// KEY1 bit 0: the prepare-speed-switch flag, consumed by STOP.
     key1_armed: bool,
+    /// Cheats: RAM writes fire before every frame, Game Genie codes patch ROM
+    /// reads. Not part of a save state.
+    cheats: Vec<Code>,
     // OAM DMA
     dma_left: u16,
     dma_active: bool,
@@ -122,6 +126,7 @@ impl Machine {
             serial_clock: 0,
             serial_out: Vec::new(),
             key1_armed: false,
+            cheats: Vec::new(),
             dma_left: 0,
             dma_active: false,
             boot_rom_enabled: false,
@@ -154,6 +159,47 @@ impl Machine {
         self.hdma_active = false;
         self.frames_run = 0;
         self.key1_armed = false;
+        // Cheats stay: a state load restores them separately.
+    }
+
+    /// Use these cheats and no others. RAM writes fire before every frame; a
+    /// Game Genie code replaces what the CPU reads at its ROM address, but only
+    /// when the cartridge would return its compare byte (when one is given).
+    /// Neither is part of a save state.
+    pub fn set_cheats(&mut self, codes: &[Code]) {
+        self.cheats = codes.to_vec();
+    }
+
+    /// The cartridge's byte at `addr`, or a Game Genie replacement.
+    fn rom_byte(&self, addr: u16) -> u8 {
+        let byte = self.cart.read_rom(addr);
+        for &code in &self.cheats {
+            if let Code::Rom { addr: a, value, compare } = code
+                && a == addr
+                && compare.is_none_or(|c| c == byte)
+            {
+                return value;
+            }
+        }
+        byte
+    }
+
+    /// Write the RAM cheats before each frame.
+    fn apply_cheats(&mut self) {
+        for i in 0..self.cheats.len() {
+            let Code::Ram { addr, value } = self.cheats[i] else { continue };
+            match addr {
+                0xa000..=0xbfff => {
+                    if let Some(b) = self.cart.sram.get_mut((addr - 0xa000) as usize) {
+                        *b = value;
+                    }
+                }
+                0xc000..=0xdfff => self.set_wram_at(addr, value),
+                0xe000..=0xfdff => self.set_wram_at(addr - 0x2000, value),
+                0xff80..=0xfffe => self.hram[(addr - 0xff80) as usize] = value,
+                _ => {}
+            }
+        }
     }
 
     // ---- Memory --------------------------------------------------------
@@ -407,7 +453,7 @@ impl Machine {
 
     fn dma_read(&self, addr: u16) -> u8 {
         match addr {
-            0x0000..=0x7fff => self.cart.read_rom(addr),
+            0x0000..=0x7fff => self.rom_byte(addr),
             0x8000..=0x9fff => self.ppu.vram_read(addr),
             0xa000..=0xbfff => self.cart.read_ram(addr),
             0xc000..=0xdfff => self.wram_at(addr),
@@ -437,7 +483,7 @@ impl Machine {
 
     fn read_byte(&mut self, addr: u16) -> u8 {
         match addr {
-            0x0000..=0x7fff => self.cart.read_rom(addr),
+            0x0000..=0x7fff => self.rom_byte(addr),
             0x8000..=0x9fff => self.ppu.vram_read(addr),
             0xa000..=0xbfff => self.cart.read_ram(addr),
             0xc000..=0xdfff => self.wram_at(addr),
@@ -623,6 +669,10 @@ impl Machine {
     }
 
     pub fn run_frame(&mut self) {
+        // Cheats are written before every frame, so the game cannot change
+        // them for long.
+        self.apply_cheats();
+
         let target = self.frames_run + 1;
         // A frame is 70,224 T-cycles (or 2x that in double speed). When the
         // LCD is off the PPU stops counting lines, so the tick budget keeps
@@ -1071,5 +1121,34 @@ mod tests {
             m.step();
         }
         assert!(m.cpu.b != 0 || m.cpu.halt_bug, "halt bug: PC must not advance past HALT");
+    }
+
+    #[test]
+    fn ram_cheat_is_written_before_every_frame() {
+        // GameShark 01FF16D0 -> address $D016 gets $FF. The program writes 0
+        // there, but the cheat must put $FF back before the next frame.
+        let mut m = Machine::new(tiny_rom(&[0x18, 0xfe]));
+        m.set_cheats(&[Code::Ram { addr: 0xd016, value: 0xff }]);
+        m.set_wram_at(0xd016, 0);
+        m.run_frame();
+        assert_eq!(m.wram_at(0xd016), 0xff);
+    }
+
+    #[test]
+    fn game_genie_replaces_a_rom_read_only_on_its_compare_byte() {
+        // tiny_rom has 0x00 everywhere except the header and program.
+        let mut m = Machine::new(tiny_rom(&[0x18, 0xfe]));
+        // Address $0200 holds $00: a compare byte of $00 fires.
+        m.set_cheats(&[Code::Rom { addr: 0x0200, value: 0x99, compare: Some(0x00) }]);
+        assert_eq!(m.read_byte(0x0200), 0x99);
+        // A compare byte that does not match must not fire.
+        m.set_cheats(&[Code::Rom { addr: 0x0200, value: 0x99, compare: Some(0x42) }]);
+        assert_eq!(m.read_byte(0x0200), 0x00);
+        // Without a compare byte the read is always replaced.
+        m.set_cheats(&[Code::Rom { addr: 0x0200, value: 0x99, compare: None }]);
+        assert_eq!(m.read_byte(0x0200), 0x99);
+        // Off means the cartridge byte again.
+        m.set_cheats(&[]);
+        assert_eq!(m.read_byte(0x0200), 0x00);
     }
 }

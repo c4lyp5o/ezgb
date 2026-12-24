@@ -64,6 +64,21 @@ pub mod irq {
     pub const TIMER1: u16 = 1 << 4;
 }
 
+/// The GBA's keys, in KEYINPUT's own bit order (a pressed key clears its
+/// bit; the register reads 0x03FF when nothing is held).
+pub mod key {
+    pub const A: u16 = 1 << 0;
+    pub const B: u16 = 1 << 1;
+    pub const SELECT: u16 = 1 << 2;
+    pub const START: u16 = 1 << 3;
+    pub const RIGHT: u16 = 1 << 4;
+    pub const LEFT: u16 = 1 << 5;
+    pub const UP: u16 = 1 << 6;
+    pub const DOWN: u16 = 1 << 7;
+    pub const R: u16 = 1 << 8;
+    pub const L: u16 = 1 << 9;
+}
+
 /// The cartridge storage: ROM plus the battery-backed save chip.
 #[derive(Clone, Debug)]
 pub struct GbaCart {
@@ -356,8 +371,7 @@ impl Gba {
     }
 
     /// Power-on state after the BIOS hands off to the cartridge.
-    pub fn reset(&mut self) {
-        self.cpu = Arm7::new();
+    pub fn reset(&mut self) {        self.cpu = Arm7::new();
         // System mode, IRQ/FIQ disabled, PC at the cartridge entry point.
         self.cpu.cpsr = 0x6000_001f;
         self.cpu.r = [0; 16];
@@ -861,6 +875,11 @@ impl Gba {
 
     pub fn frame_packed(&self) -> Vec<u32> {
         self.frame.clone()
+    }
+
+    /// Press / release the GBA keys, active low in KEYINPUT.
+    pub fn set_buttons(&mut self, pad: u16) {
+        self.bus.io[(io::KEYINPUT / 2) as usize] = !pad & 0x03FF;
     }
 }
 

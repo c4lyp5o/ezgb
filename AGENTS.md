@@ -34,3 +34,9 @@ Guidance for AI coding agents working on ezgb, one of the ez* apps. Humans:
 - The Game Boy Advance core is `src/arm7.rs` (ARM7TDMI, checked against the SingleStepTests ARM7TDMI sample in `tests/arm7_sst.rs`) and `src/gba.rs` (bus, memory map, timers, PPU modes 0/3/4, SWI HLE, save states). `.gba` files load through the CLI headless path; the window UI is Game Boy only. The `gba-tests` ROMs are the gate: `arm.gba`, `thumb.gba` and `memory.gba` must print "All tests passed"; `bios.gba` needs a real 16 KiB BIOS image.
 - The app is named `ezgb`, lowercase, in UI and docs.
 - Docs follow the ez writing style: talk to "you", task-titled sections, numbered steps that start with a verb, "You should see …", troubleshooting as a table. `README.md` is for players; build, internals and measurements go in `DEVELOPER.md`.
+
+## Cheats and input notes
+
+- Cheats: `src/cheat.rs` (GameShark / Game Genie). `Machine::set_cheats` applies them before every frame; a Game Genie code patches ROM reads with a compare check and never mutates the cartridge. Per-game lists live under `~/.config/ezgb/cheats/<rom>.cheats` (not next to the ROM).
+- `--load-ram` loads the battery file before boot for Game Boy and Game Boy Advance ROMs; GBA requires a matching save size.
+- `Gba::set_buttons` sets KEYINPUT active low so a future window UI can drive `.gba`.

@@ -78,6 +78,33 @@ impl Frame {
             .map_err(|e| format!("cannot write PNG pixels: {e}"))?;
         Ok(())
     }
+
+    /// [`Frame::write_png`], upscaled through a picture filter.
+    pub fn write_filtered_png(&self, path: impl AsRef<Path>, scale: usize, filter: crate::video::Filter) -> Result<(), String> {
+        let path = path.as_ref();
+        if filter == crate::video::Filter::Nearest {
+            return self.write_png(path, scale);
+        }
+        let scale = scale.clamp(1, 8);
+        let height = self.pixels.len() / self.width;
+        let mut scaler = crate::video::Scaler::new(filter);
+        let out = scaler.run(&self.pixels, self.width, height, scale);
+        let bytes: Vec<u8> = out.iter().flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8]).collect();
+        let w = self.width * scale;
+        let h = height * scale;
+        let file = std::fs::File::create(path)
+            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        let mut encoder = png::Encoder::new(file, w as u32, h as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("cannot write PNG header: {e}"))?;
+        writer
+            .write_image_data(&bytes)
+            .map_err(|e| format!("cannot write PNG pixels: {e}"))?;
+        Ok(())
+    }
 }
 
 /// Write an RGB8 picture as a PNG, upscaled `scale` times through `filter`.

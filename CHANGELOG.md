@@ -3,6 +3,21 @@
 ## [Unreleased]
 
 ### Added
+- **Cheat codes.** `src/cheat.rs` reads GameShark (`01FF16D0`, one byte
+  written to RAM before every frame) and Game Genie codes (`0A1-B9F`, the
+  nine-digit `DD2-103-ACB` with a compare byte too; decoded against the
+  published Frohwein notes and the gbgenie reference). `Machine::set_cheats`
+  applies them; a Game Genie code patches what the CPU reads from ROM,
+  checking the compare byte, without modifying the cartridge.
+- **Cheats in the window UI.** Pause menu **Cheats...**: scroll the list,
+  switch a code on or off, **Add a code...** with a typed line
+  (`01FF16D0 Infinite lives`), **Remove a code...**. Each game keeps its list
+  in `~/.config/ezgb/cheats/<rom>.cheats`.
+- **`--cheat <CODE>`** on the command line, repeatable.
+- **Pause menu Reset and Quit**, and **Back to launcher** moves down.
+- **`--filter`** now applies to `--dump` and `--window` (was parsed and
+  ignored).
+- **GBA keys.** `gba::key` and `Gba::set_buttons`: KEYINPUT is active low.
 - **Game Boy Advance core.** `.gba` files now load and run: the ARM7TDMI in
   ARM and Thumb state, the GBA memory map and mirrors, timers, interrupt
   dispatch, a scanline PPU for bitmap modes 0, 3 and 4, and HLE for the BIOS
@@ -11,9 +26,17 @@
   channels, DMA transfers, OBJ rendering, cartridge save types other than
   the SRAM window, and the window UI for `.gba`.
 - **`--rom x.gba`** on the command line, with `--frames`, `--dump`,
-  `--save-state` / `--load-state` and `--save-ram` as for Game Boy ROMs.
+  `--save-state` / `--load-state`, `--save-ram` and `--load-ram` as for Game
+  Boy ROMs.
 
 ### Fixed
+- **`--load-ram` was parsed but never applied** for Game Boy ROMs; it now
+  loads the battery file before boot (and works for `.gba` too, when the
+  size matches).
+- **A bare double-click with no arguments** opens the launcher, and the
+  Windows console window is hidden like ezsnes.
+- **Controls from the pause menu** closed to the launcher instead of back to
+  the paused game.
 - **CGB speed switch.** Writing `KEY1` now only arms the switch; `STOP`
   performs it. Previously the switch happened on the `KEY1` write and the
   CPU stayed stopped forever, so every CGB-enhanced test ROM that called
