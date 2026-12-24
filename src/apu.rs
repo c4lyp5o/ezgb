@@ -186,7 +186,20 @@ impl Apu {
         let fs_timer = self.fs_timer;
         let samp_acc = self.samp_acc;
         let hp = self.hp;
+        // DMG keeps channel lengths across power-off; CGB clears them. The
+        // power_off caller has just reset everything above with the re-init,
+        // so restore the surviving lengths.
+        let ch1_len = self.ch1.length;
+        let ch2_len = self.ch2.length;
+        let ch3_len = self.ch3.length;
+        let ch4_len = self.ch4.length;
         *self = Self::with_mode(self.cgb);
+        if !self.cgb {
+            self.ch1.length = ch1_len;
+            self.ch2.length = ch2_len;
+            self.ch3.length = ch3_len;
+            self.ch4.length = ch4_len;
+        }
         self.samples = samples;
         self.wave = wave;
         self.fs_step = fs_step;
