@@ -126,9 +126,22 @@ SingleStepTests vectors:
 | blargg mem_timing-2 | 3 / 3 |
 | blargg interrupt_time | 1 / 1 |
 | blargg halt_bug | 1 / 1 |
-| blargg dmg_sound | 4 / 12 |
-| blargg cgb_sound | 3 / 12 |
+| blargg dmg_sound | 6 / 10 |
+| blargg cgb_sound | 7 / 11 |
 | blargg oam_bug | 1 / 8 |
+
+Game Boy Advance, checked against the community
+[gba-tests](https://github.com/jsmolka/gba-tests) ROMs:
+
+| Suite | Passes |
+| --- | --- |
+| gba-tests arm | all tests passed |
+| gba-tests thumb | all tests passed |
+| gba-tests memory | all tests passed |
+| gba-tests ppu | visual (hello, shades, stripes) |
+| gba-tests save | not run yet |
+| gba-tests bios | needs the real 16 KiB BIOS image (SWI HLE cannot fake its instruction words) |
+| SingleStepTests ARM7TDMI (sample, 900 cases) | 858 / 900 |
 
 The sound ROMs that fail are the hardware's quirky corners (sweep calculation
 quirks, extra length clocking, wave RAM while a sample is being fetched), and

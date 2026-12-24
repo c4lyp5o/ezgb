@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+- **Game Boy Advance core.** `.gba` files now load and run: the ARM7TDMI in
+  ARM and Thumb state, the GBA memory map and mirrors, timers, interrupt
+  dispatch, a scanline PPU for bitmap modes 0, 3 and 4, and HLE for the BIOS
+  SWIs the test ROMs use (Div, Sqrt, CpuSet, CpuFastSet, VBlankIntrWait).
+  Save states use the `EZGBAST01` format. Not there yet: the GBA sound
+  channels, DMA transfers, OBJ rendering, cartridge save types other than
+  the SRAM window, and the window UI for `.gba`.
+- **`--rom x.gba`** on the command line, with `--frames`, `--dump`,
+  `--save-state` / `--load-state` and `--save-ram` as for Game Boy ROMs.
+
 ### Fixed
 - **CGB speed switch.** Writing `KEY1` now only arms the switch; `STOP`
   performs it. Previously the switch happened on the `KEY1` write and the

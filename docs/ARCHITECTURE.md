@@ -70,10 +70,33 @@ SRAM, then the frame). `Machine::load` checks the magic, the ROM id, every
 length, and rejects trailing bytes, so a state from another ROM or a truncated
 file fails with a message instead of corrupting the run.
 
+## The Game Boy Advance core
+
+A second machine lives beside the Game Boy one:
+
+- `arm7`: the ARM7TDMI in ARM and Thumb state against a small `ArmBus` trait
+  (`read8/16/32`, `write8/16/32`, `fetch16/32`, `swi`). Banked registers per
+  mode, SWP, multiply/long multiply, block transfers with the ARMv4
+  base-in-rlist and empty-rlist rules, the PC+12 store quirk, misaligned
+  rotate loads.
+- `gba`: `GbaCart` (header title, ROM, 64 KiB SRAM window), `GbaBus` (BIOS
+  16 KiB, EWRAM 256 KiB mirrored twice, IWRAM 32 KiB, IO, palette 1 KiB, VRAM
+  96 KiB, OAM 1 KiB, ROM modulo its size), the IO registers the tests touch,
+  two timers, VBlank/HBlank/VCount interrupts, a scanline PPU for modes 0, 3
+  and 4, and HLE for the BIOS SWIs the test ROMs use (VBlankIntrWait, Div,
+  Sqrt, CpuSet, CpuFastSet). `Gba::new(cart)` starts after the BIOS
+  hand-off; `Gba::with_bios(cart, image)` uses a real BIOS image if you
+  supply one.
+- `Gba::step` runs one CPU instruction and advances the frame/line counters;
+  `run_frame` runs to the next VBlank. `save`/`load` serialize the CPU, bus
+  memories, IO, timers, PPU and frame with magic `EZGBAST01`.
+
 ## Scope
 
 Game Boy and Game Boy Color: MBC1, MBC2, MBC3 (with RTC) and MBC5, DMG and
 CGB palettes, CGB double speed, WRAM banking, OAM DMA and HDMA, the serial
-port, the joypad. Not modelled: the Super Game Boy, the Game Boy Advance (a
-`.gba` file is refused), the OAM bug's exact timing, and dot-exact PPU
-timing. Unsupported mappers fail at load.
+port, the joypad. Game Boy Advance: the ARM7TDMI, the memory map, the timers
+the tests need, modes 0/3/4 and the BIOS SWIs above. Not modelled: the Super
+Game Boy, the GBA sound channels, DMA (only the registers exist), OAM/OBJ
+rendering beyond the bitmap modes, the OAM bug's exact timing, and dot-exact
+PPU timing. Unsupported mappers fail at load.

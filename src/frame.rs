@@ -26,7 +26,7 @@ impl Frame {
 
     /// Build a frame from packed pixels of the given width and height.
     pub fn from_pixels(pixels: Vec<u32>, width: usize, number: u64) -> Self {
-        let height = if width == 0 { 0 } else { pixels.len() / width };
+        let height = pixels.len().checked_div(width).unwrap_or(0);
         Self { pixels, width, height, number }
     }
 

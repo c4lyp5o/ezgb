@@ -294,10 +294,8 @@ impl Arm7 {
     /// bank in and stashes the user's r8-r14; leaving does the reverse.
     fn swap_fiq(&mut self) {
         // Swap r8-r14 (FIQ's bank) but not r15 (PC).
-        for i in 0..7 {
-            let v = self.r[8 + i];
-            self.r[8 + i] = self.r_fiq[i];
-            self.r_fiq[i] = v;
+        for (a, b) in self.r[8..15].iter_mut().zip(self.r_fiq.iter_mut()) {
+            std::mem::swap(a, b);
         }
     }
 
@@ -875,7 +873,7 @@ impl Arm7 {
                 // A misaligned SWP reads the aligned word rotated right by
                 // 8 * (addr & 3); the store still lands at the aligned address.
                 let v = bus.read32(addr & !3);
-                v.rotate_right(((addr & 3) * 8) as u32)
+                v.rotate_right((addr & 3) * 8)
             };
             let src = self.reg(rm);
             if byte {
@@ -1300,7 +1298,7 @@ impl Arm7 {
                     4 => {
                         // LDR: misaligned word loads rotate right by 8*(addr&3).
                         let mut v = bus.read32(addr & !3);
-                        if (addr & 3) != 0 { v = v.rotate_right(((addr & 3) * 8) as u32); }
+                        if (addr & 3) != 0 { v = v.rotate_right((addr & 3) * 8); }
                         self.r[rd] = v;
                     }
                     5 => {
@@ -1337,7 +1335,7 @@ impl Arm7 {
                     } else {
                         // Thumb word load: misaligned reads rotate right.
                         let mut v = bus.read32(addr & !3);
-                        if (addr & 3) != 0 { v = v.rotate_right(((addr & 3) * 8) as u32); }
+                        if (addr & 3) != 0 { v = v.rotate_right((addr & 3) * 8); }
                         v
                     };
                 } else if byte {
@@ -1368,7 +1366,7 @@ impl Arm7 {
                 let addr = self.r[13].wrapping_add((instr & 0xff) * 4);
                 if load {
                     let mut v = bus.read32(addr & !3);
-                    if (addr & 3) != 0 { v = v.rotate_right(((addr & 3) * 8) as u32); }
+                    if (addr & 3) != 0 { v = v.rotate_right((addr & 3) * 8); }
                     self.r[rd] = v;
                 } else {
                     bus.write32(addr & !3, self.r[rd]);
@@ -1534,4 +1532,118 @@ impl Arm7 {
         self.r[15] = target & !1;
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlatBus {
+        mem: Vec<u8>,
+        base: u32,
+    }
+    impl FlatBus {
+        fn new(base: u32, words: &[u32]) -> Self {
+            let mut mem = vec![0u8; words.len() * 4 + 64];
+            for (i, w) in words.iter().enumerate() {
+                mem[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            Self { mem, base }
+        }
+        fn write16_at(&mut self, i: usize, v: u16) {
+            self.mem[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    impl ArmBus for FlatBus {
+        fn read8(&mut self, a: u32) -> u8 {
+            let i = a.wrapping_sub(self.base) as usize;
+            self.mem.get(i).copied().unwrap_or(0)
+        }
+        fn read16(&mut self, a: u32) -> u16 {
+            u16::from_le_bytes([self.read8(a), self.read8(a + 1)])
+        }
+        fn read32(&mut self, a: u32) -> u32 {
+            u32::from_le_bytes([
+                self.read8(a),
+                self.read8(a + 1),
+                self.read8(a + 2),
+                self.read8(a + 3),
+            ])
+        }
+        fn write8(&mut self, a: u32, v: u8) {
+            let i = a.wrapping_sub(self.base) as usize;
+            if let Some(b) = self.mem.get_mut(i) {
+                *b = v;
+            }
+        }
+        fn write16(&mut self, a: u32, v: u16) {
+            self.write8(a, v as u8);
+            self.write8(a + 1, (v >> 8) as u8);
+        }
+        fn write32(&mut self, a: u32, v: u32) {
+            for i in 0..4 {
+                self.write8(a + i, (v >> (8 * i)) as u8);
+            }
+        }
+    }
+
+    fn run(arms: &[u32]) -> (Arm7, FlatBus) {
+        let mut bus = FlatBus::new(0x0800_0000, arms);
+        let mut cpu = Arm7::new();
+        cpu.r[15] = 0x0800_0000;
+        for _ in 0..arms.len() {
+            cpu.step(&mut bus);
+        }
+        (cpu, bus)
+    }
+
+    #[test]
+    fn msr_writes_flags_in_both_forms() {
+        // msr cpsr_f, #0x40000000 (rot 1, imm 1) sets Z.
+        let (cpu, _) = run(&[0xe328_f101]);
+        assert_ne!(cpu.cpsr & Z, 0);
+        // msr cpsr_f, r1 with r1 = 0 clears Z; the register form must decode.
+        let (cpu, _) = run(&[0xe328_f101, 0xe3a0_1000, 0xe128_f001]);
+        assert_eq!(cpu.cpsr & Z, 0);
+        // mov r1, #0x40000000 ; msr cpsr_f, r1 sets Z.
+        let (cpu, _) = run(&[0xe3a0_1101, 0xe128_f001]);
+        assert_ne!(cpu.cpsr & Z, 0);
+    }
+
+    #[test]
+    fn long_multiply_uses_hi_lo_order_and_n_flag() {
+        // mov r0, #2 ; mov r1, #0x80000000 ; umulls r3, r2, r0, r1
+        // 2 * 0x80000000 = 0x1_00000000 -> r2 = lo = 0, r3 = hi = 1
+        let (cpu, _) = run(&[0xe3a0_0002, 0xe3a0_1102, 0xe093_2190]);
+        assert_eq!(cpu.r[2], 0);
+        assert_eq!(cpu.r[3], 1);
+        // Negative: mov r0, #-1 ; mov r1, #2 ; smulls r3, r2, r0, r1
+        // -1 * 2 = -2 = 0xffffffff_fffffffe -> r2 = lo, r3 = hi, N set.
+        let (cpu, _) = run(&[0xe3e0_0000, 0xe3a0_1002, 0xe0d3_2190]);
+        assert_eq!(cpu.r[2], 0xffff_fffe);
+        assert_eq!(cpu.r[3], 0xffff_ffff);
+        assert_ne!(cpu.cpsr & N, 0);
+    }
+
+    #[test]
+    fn fiq_mode_does_not_clobber_pc() {
+        // msr cpsr, #0x11 (FIQ) ; mov r0, #1 ; msr cpsr, #0x1f (SYS)
+        let (cpu, _) = run(&[0xe321_f011, 0xe3a0_0001, 0xe321_f01f]);
+        assert_eq!(cpu.mode(), 0x1f);
+        assert_eq!(cpu.r[0], 1);
+    }
+
+    #[test]
+    fn thumb_lsr_immediate_is_a_shift() {
+        // Thumb: mov r0, #64 (0x2040) ; lsr r0, r0, #6 (0x0c80) -> r0 = 1
+        let mut bus = FlatBus::new(0x0800_0000, &[0, 0]);
+        bus.write16_at(0, 0x2064);
+        bus.write16_at(1, 0x0980);
+        let mut cpu = Arm7::new();
+        cpu.r[15] = 0x0800_0000;
+        cpu.cpsr |= T;
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.r[0], 1);
+    }
 }

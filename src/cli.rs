@@ -3,13 +3,13 @@
 use std::path::PathBuf;
 
 pub const USAGE: &str = "\
-ezgb — Game Boy and Game Boy Color emulator written from scratch.
+ezgb — Game Boy, Game Boy Color and Game Boy Advance emulator written from scratch.
 
 USAGE:
     ezgb --rom <PATH> [OPTIONS]
 
 OPTIONS:
-    --rom <PATH>        Game Boy ROM image (.gb/.gbc, or a .zip holding one)
+    --rom <PATH>        ROM image (.gb/.gbc/.gba, or a .zip holding one)
     --frames <N>        Frames to emulate (default 60)
     --dump <PATH>       Write the final frame as an RGB PNG
     --dump-scale <N>    Upscale the --dump picture 1-8 times (default 1)

@@ -455,7 +455,7 @@ impl Gba {
         let mut src = src;
         for _ in 0..count {
             if word {
-                let v = if fill { self.bus.read32(src) } else { self.bus.read32(src) };
+                let v = self.bus.read32(src);
                 self.bus.write32(dst, v);
                 if !fill {
                     src = src.wrapping_add(4);
@@ -605,10 +605,8 @@ impl Gba {
         let cur = self.bus.io[(io::DISPSTAT / 2) as usize];
         if in_vblank {
             self.bus.io[(io::DISPSTAT / 2) as usize] = cur | 1;
-            if !(cur & 1 != 0) || v == LINES_VISIBLE {
-                if dispstat & (1 << 3) != 0 {
-                    self.raise_irq(irq::VBLANK);
-                }
+            if (!(cur & 1 != 0) || v == LINES_VISIBLE) && dispstat & (1 << 3) != 0 {
+                self.raise_irq(irq::VBLANK);
             }
         } else {
             self.bus.io[(io::DISPSTAT / 2) as usize] = cur & !1;
@@ -720,7 +718,7 @@ impl Gba {
                 2 => (256, 512),
                 _ => (512, 512),
             };
-            let sx = (hofs as usize + 0) & (map_w - 1);
+            let sx = hofs as usize & (map_w - 1);
             let sy = (vofs as usize + y) & (map_h - 1);
             let bg_pal = if colors_256 { 0 } else { (bg & 1) * 0x20 };
             for x in 0..SCREEN_W {
@@ -847,8 +845,8 @@ impl Gba {
         self.bus.cart.sram[..sram_len].copy_from_slice(r.bytes(sram_len)?);
         let pixels = self.frame.len();
         let raw = r.bytes(pixels * 4)?;
-        for (i, chunk) in raw.chunks_exact(4).enumerate() {
-            self.frame[i] = u32::from_le_bytes(chunk.try_into().unwrap());
+        for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+            self.frame[i] = u32::from_le_bytes(*chunk);
         }
         r.finish()
     }

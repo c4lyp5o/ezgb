@@ -27,7 +27,7 @@ not come with any.
 ### What you need
 
 - A computer with Windows 10 or 11, Linux, or macOS 11 or newer.
-- A game: a ROM file (`.gb` or `.gbc`, or a `.zip` with one inside) of a game
+- A game: a ROM file (`.gb`, `.gbc` or `.gba`, or a `.zip` with one inside) of a game
   you own.
 
 ### 1. Get ezgb
@@ -168,8 +168,8 @@ Filters look best at a large **Window size**.
 | macOS says ezgb *cannot be opened* | You downloaded it with a browser. Run `xattr -d com.apple.quarantine ezgb` in the ezgb folder, or use the commands in [macOS](#macos). |
 | *unsupported cartridge mapper 0x..* | The game uses a cartridge chip ezgb does not have yet. See [which games run](DEVELOPER.md#which-games-run). |
 | *ROM header checksum mismatch* | The file is not a Game Boy ROM, or it is damaged. Get a clean copy. |
-| *zip: no .gb or .gbc file inside* | The zip has no `.gb`/`.gbc` file. Check what is in it. |
-| *Game Boy Advance images are not supported yet* | ezgb plays Game Boy and Game Boy Color only. A `.gba` file needs a different emulator. |
+| *zip: no .gb, .gbc or .gba file inside* | The zip has no Game Boy or Game Boy Advance ROM in it. Check what is in it. |
+| A `.gba` file shows a black screen or wrong picture | The Game Boy Advance core is early: the CPU, memory map, timers and bitmap modes run the test ROMs, but sound, DMA, sprites and the window UI are not there yet. Use the command line (`ezgb --rom game.gba --frames 600 --dump out.png`). |
 | *No sound: none of pacat, pw-cat, aplay works here* (Linux) | Install your desktop's sound tools, for example `sudo apt install pulseaudio-utils`. |
 | The game runs slowly | Choose **Sharp pixels**, or a smaller **Window size**. |
 

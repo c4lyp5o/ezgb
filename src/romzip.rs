@@ -3,7 +3,7 @@
 //! The zip reader takes stored and deflated entries (what ROM archives use),
 //! checks their CRC-32, and needs no crate: [`inflate`] is a small DEFLATE
 //! (RFC 1951) decoder. Same reader as eznes/ezsnes, for Game Boy images
-//! (`.gb` and `.gbc`).
+//! (`.gb`, `.gbc`) and Game Boy Advance images (`.gba`).
 
 use std::path::Path;
 
@@ -31,7 +31,7 @@ fn u32_at(b: &[u8], at: usize) -> Result<usize, String> {
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
 }
 
-/// The first `.gb` or `.gbc` file in a zip archive.
+/// The first `.gb`, `.gbc` or `.gba` file in a zip archive.
 pub fn unzip_rom(zip: &[u8]) -> Result<Vec<u8>, String> {
     // The end-of-central-directory record is in the last 64 KiB + 22 bytes
     // (it may be followed by a comment).
@@ -57,7 +57,7 @@ pub fn unzip_rom(zip: &[u8]) -> Result<Vec<u8>, String> {
         let name = zip.get(at + 46..at + 46 + name_len).ok_or("zip: truncated")?;
         at += 46 + name_len + extra_len + comment_len;
         let lower = name.to_ascii_lowercase();
-        if !(lower.ends_with(b".gb") || lower.ends_with(b".gbc")) {
+        if !(lower.ends_with(b".gb") || lower.ends_with(b".gbc") || lower.ends_with(b".gba")) {
             continue;
         }
         if size > MAX_ROM {
@@ -78,7 +78,7 @@ pub fn unzip_rom(zip: &[u8]) -> Result<Vec<u8>, String> {
         }
         return Ok(out);
     }
-    Err("zip: no .gb or .gbc file inside".into())
+    Err("zip: no .gb, .gbc or .gba file inside".into())
 }
 
 /// CRC-32 (IEEE), as zip uses.
