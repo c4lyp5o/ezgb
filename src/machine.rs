@@ -95,7 +95,7 @@ impl Machine {
         let mut m = Self {
             cpu: Cpu::new(),
             ppu: Ppu::new(cgb),
-            apu: Apu::new(),
+            apu: Apu::with_mode(cgb),
             cart,
             cgb,
             double_speed: false,

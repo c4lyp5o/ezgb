@@ -79,6 +79,9 @@ struct Noise {
 }
 
 pub struct Apu {
+    /// True in CGB mode: the wave channel's RAM reads behave differently
+    /// while the channel is active.
+    cgb: bool,
     // Registers, with write-only bits that read back 1.
     nr10: u8,
     nr11: u8,
@@ -120,13 +123,18 @@ pub struct Apu {
 
 impl Default for Apu {
     fn default() -> Self {
-        Self::new()
+        Self::with_mode(false)
     }
 }
 
 impl Apu {
     pub fn new() -> Self {
+        Self::with_mode(false)
+    }
+
+    pub fn with_mode(cgb: bool) -> Self {
         Self {
+            cgb,
             nr10: 0x80,
             nr11: 0x3f,
             nr12: 0,
@@ -165,7 +173,7 @@ impl Apu {
 
     pub fn reset(&mut self) {
         let capture = self.capture;
-        *self = Self::new();
+        *self = Self::with_mode(self.cgb);
         self.capture = capture;
     }
 
@@ -178,7 +186,7 @@ impl Apu {
         let fs_timer = self.fs_timer;
         let samp_acc = self.samp_acc;
         let hp = self.hp;
-        *self = Self::new();
+        *self = Self::with_mode(self.cgb);
         self.samples = samples;
         self.wave = wave;
         self.fs_step = fs_step;
