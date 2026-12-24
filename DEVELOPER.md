@@ -127,7 +127,7 @@ SingleStepTests vectors:
 | blargg interrupt_time | 1 / 1 |
 | blargg halt_bug | 1 / 1 |
 | blargg dmg_sound | 6 / 10 |
-| blargg cgb_sound | 7 / 11 |
+| blargg cgb_sound | 8 / 11 |
 | blargg oam_bug | 1 / 8 |
 
 Game Boy Advance, checked against the community

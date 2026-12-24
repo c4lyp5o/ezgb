@@ -14,8 +14,6 @@ const CLOCK_HZ: u64 = 4_194_304;
 const SAMPLE_PERIOD_Q16: u64 = (CLOCK_HZ << 16) / SAMPLE_RATE as u64;
 /// Frame sequencer step: 512 Hz = 4,194,304 / 512 = 8,192 T-cycles, in Q16.
 const FS_PERIOD_Q16: u64 = 8_192 << 16;
-/// Timer period in T-cycles of the CPU clock (2 MHz).
-const T2: u64 = 2;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Pulse {
@@ -262,7 +260,22 @@ impl Apu {
                 | ((self.ch2.enabled as u8) << 1)
                 | ((self.ch3.enabled as u8) << 2)
                 | ((self.ch4.enabled as u8) << 3),
-            0x30..=0x3f => self.wave[(a - 0x30) & 0xf],
+            0x30..=0x3f => {
+                let i = (a - 0x30) & 0xf;
+                if self.ch3.enabled && self.ch3.dac {
+                    // While the wave channel plays, every wave RAM address is
+                    // the byte the channel is reading. On the DMG the access
+                    // only works within a couple of clocks of a fetch; at any
+                    // other time reads return $FF.
+                    if self.cgb || self.wave_fetch_soon() {
+                        self.wave[(self.ch3.pos >> 1) as usize & 0xf]
+                    } else {
+                        0xff
+                    }
+                } else {
+                    self.wave[i]
+                }
+            }
             _ => 0xff,
         }
     }
@@ -359,7 +372,12 @@ impl Apu {
                 self.nr32 = value;
                 self.ch3.vol_code = (value >> 5) & 3;
             }
-            0x1d => self.nr33 = value,
+            0x1d => {
+                // NR33 low frequency byte: the reload period follows at once,
+                // but the countdown in flight is not reloaded.
+                self.nr33 = value;
+                self.ch3.freq = (self.ch3.freq & 0x700) | value as u16;
+            }
             0x1e => {
                 self.nr34 = value;
                 self.ch3.freq = ((value as u16 & 7) << 8) | self.nr33 as u16;
@@ -410,8 +428,18 @@ impl Apu {
             }
             0x30..=0x3f => {
                 let i = (a - 0x30) & 0xf;
-                self.wave[i] = value;
-                self.ch3.ram[i] = value;
+                if self.ch3.enabled && self.ch3.dac {
+                    // While playing, writes hit the byte being read (DMG only
+                    // within a couple of clocks of the fetch).
+                    if self.cgb || self.wave_fetch_soon() {
+                        let cur = (self.ch3.pos >> 1) as usize & 0xf;
+                        self.wave[cur] = value;
+                        self.ch3.ram[cur] = value;
+                    }
+                } else {
+                    self.wave[i] = value;
+                    self.ch3.ram[i] = value;
+                }
             }
             _ => {}
         }
@@ -495,7 +523,7 @@ impl Apu {
         self.trigger_length(0, 64);
         let c = &mut self.ch1;
         c.enabled = c.dac;
-        c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 4 * T2) << 16;
+        c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 4) << 16;
         c.duty_pos = 0;
         c.vol = self.nr12 >> 4;
         c.env_period = self.nr12 & 7;
@@ -517,7 +545,7 @@ impl Apu {
         self.trigger_length(1, 64);
         let c = &mut self.ch2;
         c.enabled = c.dac;
-        c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 4 * T2) << 16;
+        c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 4) << 16;
         c.duty_pos = 0;
         c.vol = self.nr22 >> 4;
         c.env_period = self.nr22 & 7;
@@ -528,7 +556,7 @@ impl Apu {
         self.trigger_length(2, 256);
         let c = &mut self.ch3;
         c.enabled = c.dac;
-        c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 2 * T2) << 16;
+        c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 2) << 16;
         c.pos = 0;
         c.playing = true;
         c.ram = self.wave;
@@ -675,7 +703,7 @@ impl Apu {
         if next <= 2047 && self.ch1.sweep_shift != 0 {
             self.ch1.sweep_shadow = next;
             self.ch1.freq = next;
-            self.ch1.timer = ((2048u16.wrapping_sub(next)) as u64 * 4 * T2) << 16;
+            self.ch1.timer = ((2048u16.wrapping_sub(next)) as u64 * 4) << 16;
             // A second calculation can also disable the channel.
             let _ = self.sweep_calc();
         }
@@ -684,12 +712,13 @@ impl Apu {
     /// Advance by `t_cycles` T-cycles (the CPU clock) and emit samples.
     pub fn clock(&mut self, t_cycles: u32) {
         let t = (t_cycles as u64) << 16;
+        // Channel timers run at the CPU clock, not at sample rate: the
+        // wave RAM access window and the fast pulse frequencies need it.
+        self.advance_channels(t);
         self.samp_acc += t;
         self.fs_timer += t;
         while self.samp_acc >= SAMPLE_PERIOD_Q16 {
-            let delta = self.samp_acc;
             self.samp_acc -= SAMPLE_PERIOD_Q16;
-            self.advance_channels(delta);
             self.emit();
         }
         while self.fs_timer >= FS_PERIOD_Q16 {
@@ -704,28 +733,34 @@ impl Apu {
         }
         // Channel 1
         if self.ch1.enabled {
-            if self.ch1.timer <= delta_q16 {
-                self.ch1.timer += ((2048u16.wrapping_sub(self.ch1.freq)) as u64 * 4 * T2) << 16;
+            let period = ((2048u16.wrapping_sub(self.ch1.freq)) as u64 * 4) << 16;
+            let mut rem = delta_q16;
+            while self.ch1.timer <= rem {
+                rem -= self.ch1.timer;
+                self.ch1.timer = period;
                 self.ch1.duty_pos = (self.ch1.duty_pos + 1) & 7;
-            } else {
-                self.ch1.timer -= delta_q16;
             }
+            self.ch1.timer -= rem;
         }
         if self.ch2.enabled {
-            if self.ch2.timer <= delta_q16 {
-                self.ch2.timer += ((2048u16.wrapping_sub(self.ch2.freq)) as u64 * 4 * T2) << 16;
+            let period = ((2048u16.wrapping_sub(self.ch2.freq)) as u64 * 4) << 16;
+            let mut rem = delta_q16;
+            while self.ch2.timer <= rem {
+                rem -= self.ch2.timer;
+                self.ch2.timer = period;
                 self.ch2.duty_pos = (self.ch2.duty_pos + 1) & 7;
-            } else {
-                self.ch2.timer -= delta_q16;
             }
+            self.ch2.timer -= rem;
         }
         if self.ch3.enabled {
-            if self.ch3.timer <= delta_q16 {
-                self.ch3.timer += ((2048u16.wrapping_sub(self.ch3.freq)) as u64 * 2 * T2) << 16;
+            let period = ((2048u16.wrapping_sub(self.ch3.freq)) as u64 * 2) << 16;
+            let mut rem = delta_q16;
+            while self.ch3.timer <= rem {
+                rem -= self.ch3.timer;
+                self.ch3.timer = period;
                 self.ch3.pos = (self.ch3.pos + 1) & 31;
-            } else {
-                self.ch3.timer -= delta_q16;
             }
+            self.ch3.timer -= rem;
         }
         if self.ch4.enabled {
             if self.ch4.timer <= delta_q16 {
@@ -739,6 +774,13 @@ impl Apu {
                 self.ch4.timer -= delta_q16;
             }
         }
+    }
+
+    /// True when the wave channel is within a few T-cycles of fetching its
+    /// next sample byte (the DMG window where wave RAM access still works).
+    fn wave_fetch_soon(&self) -> bool {
+        const WINDOW_Q16: u64 = 8 << 16;
+        self.ch3.timer <= WINDOW_Q16
     }
 
     fn ch1_sample(&self) -> f32 {
@@ -968,5 +1010,56 @@ impl Apu {
         c.env_up = r.bool()?;
         c.length_on = r.bool()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Channel timers run at the CPU clock, not at sample rate: a fast
+    /// pulse frequency must complete many duty steps in one sample period.
+    #[test]
+    fn pulse_timer_runs_at_cpu_clock() {
+        let mut a = Apu::new();
+        a.write(0xff26, 0x80); // power on
+        a.write(0xff24, 0x77);
+        a.write(0xff25, 0xff);
+        a.write(0xff11, 0x80); // 50% duty
+        a.write(0xff12, 0xf0); // full volume, DAC on
+        a.write(0xff13, 0xf8); // freq low
+        a.write(0xff14, 0x87); // trigger, freq high = 7 -> 0x7f8
+        // Period = (2048-0x7f8)*4 = 32 T-cycles. In 1000 T, ~31 duty steps.
+        let before = a.ch1.duty_pos;
+        for _ in 0..250 {
+            a.clock(4);
+        }
+        assert_ne!(a.ch1.duty_pos, before);
+    }
+
+    /// NR33 updates the wave frequency without touching the countdown; a
+    /// period change has to take effect on the next reload (cgb 12 test 7).
+    #[test]
+    fn wave_frequency_follows_nr33() {
+        let mut a = Apu::with_mode(true);
+        a.write(0xff26, 0x80);
+        a.write(0xff30, 0x00);
+        a.write(0xff31, 0x11);
+        a.write(0xff1a, 0x80);
+        a.write(0xff1c, 0x20);
+        a.write(0xff1d, 0x00);
+        a.write(0xff1e, 0x87); // trigger, freq 0x700
+        a.write(0xff1d, 0xf0); // NR33 low byte -> freq 0x7f0
+        assert_eq!(a.ch3.freq, 0x7f0);
+        // The in-flight countdown is still the old 512 T one; after it fires
+        // the reload uses the new fast period of (2048-0x7f0)*2 = 32 T.
+        for _ in 0..128 {
+            a.clock(4); // 512 T
+        }
+        assert_eq!(a.ch3.pos, 1);
+        for _ in 0..16 {
+            a.clock(4); // 64 T = two more 32 T steps
+        }
+        assert_eq!(a.ch3.pos, 3);
     }
 }
