@@ -1,0 +1,55 @@
+[package]
+name = "ezgb"
+version = "1.0.0"
+edition = "2024"
+description = "A Game Boy and Game Boy Color emulator written from scratch: one binary, fast on slow hardware, with picture filters, save states and its own UI."
+license = "MIT"
+publish = false
+
+# Single crate, one binary. Modules per hardware block, no workspace.
+
+[lib]
+name = "ezgb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ezgb"
+path = "src/main.rs"
+
+[dependencies]
+png = "0.18"
+
+# The default build is headless and has no GUI dependencies. `--features window`
+# adds a nearest-neighbour minifb presenter and the self-drawn launcher.
+[dependencies.minifb]
+version = "0.29"
+optional = true
+
+# Sound on Windows. Linux pipes to the desktop's player (pacat, pw-cat or
+# aplay), so nothing is needed (or built) there.
+[target.'cfg(windows)'.dependencies.cpal]
+version = "0.18"
+optional = true
+default-features = false
+
+# Sound on Android (the `android/` app turns this on).
+[target.'cfg(target_os = "android")'.dependencies.cpal]
+version = "0.18"
+optional = true
+default-features = false
+
+[features]
+default = []
+window = ["dep:minifb", "dep:cpal"]
+android = ["dep:cpal"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false
+
+[profile.dev]
+opt-level = 1
