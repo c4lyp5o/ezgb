@@ -258,9 +258,9 @@ impl Apu {
         let a = (addr & 0xff) as usize;
         if !self.power_on() && a != 0x26 {
             // While powered off, writes to the channel registers are ignored,
-            // except NR41 (length load) which stays writable (DMG quirk) and
+            // except NR41 (length load), which stays writable on DMG only, and
             // wave RAM which is always writable.
-            if a < 0x30 && a != 0x20 {
+            if a < 0x30 && !(a == 0x20 && !self.cgb) {
                 return;
             }
         }
