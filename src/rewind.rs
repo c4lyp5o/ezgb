@@ -5,31 +5,47 @@ use std::collections::VecDeque;
 
 use crate::machine::Machine;
 
-/// Snapshot every this many frames.
+/// Snapshot every this many frames (Game Boy).
 const EVERY: u64 = 2;
 /// Seconds of play kept (at 60 frames per second).
 const SECONDS: u64 = 15;
+/// Game Boy Advance states are much bigger (a frame, EWRAM, VRAM); keep
+/// fewer and further apart.
+pub const GBA_EVERY: u64 = 8;
+const GBA_SECONDS: u64 = 10;
 
 pub struct Rewind {
     snaps: VecDeque<Vec<u8>>,
     keep: usize,
+    /// Frames between snapshots.
+    every: u64,
 }
 
 impl Rewind {
     pub fn new() -> Self {
-        let keep = (SECONDS * 60 / EVERY) as usize;
-        Self { snaps: VecDeque::with_capacity(keep), keep }
+        Self::with(EVERY, SECONDS)
     }
 
-    /// Call after each frame: keeps a snapshot every [`EVERY`] frames.
-    pub fn record(&mut self, m: &Machine) {
-        if !m.frames_run.is_multiple_of(EVERY) {
+    /// For a Game Boy Advance game: larger states, so fewer of them.
+    pub fn gba() -> Self {
+        Self::with(GBA_EVERY, GBA_SECONDS)
+    }
+
+    fn with(every: u64, seconds: u64) -> Self {
+        let keep = (seconds * 60 / every) as usize;
+        Self { snaps: VecDeque::with_capacity(keep), keep, every }
+    }
+
+    /// Take a snapshot if one is due at `frames`, dropping the oldest when
+    /// the stack is full.
+    pub fn record_with(&mut self, frames: u64, snap: impl FnOnce() -> Vec<u8>) {
+        if !frames.is_multiple_of(self.every) {
             return;
         }
         if self.snaps.len() == self.keep {
             self.snaps.pop_front();
         }
-        self.snaps.push_back(m.snapshot());
+        self.snaps.push_back(snap());
     }
 
     /// Go back one snapshot and run a frame from it, so the picture is that
@@ -47,6 +63,22 @@ impl Rewind {
         true
     }
 
+    /// Call after each frame of a Game Boy machine.
+    pub fn record(&mut self, m: &Machine) {
+        self.record_with(m.frames_run, || m.snapshot());
+    }
+
+    /// The newest snapshot, taken off the stack (for the Game Boy Advance
+    /// path, whose load takes a frame to settle).
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
+        self.snaps.pop_back()
+    }
+
+    /// The stack can no longer be trusted (a failed load).
+    pub fn give_up(&mut self) {
+        self.snaps.clear();
+    }
+
     /// Forget everything (a new game, a loaded state).
     pub fn clear(&mut self) {
         self.snaps.clear();
@@ -54,7 +86,7 @@ impl Rewind {
 
     /// Seconds that can still be rewound.
     pub fn seconds(&self) -> f64 {
-        (self.snaps.len() as u64 * EVERY) as f64 / 60.0
+        (self.snaps.len() as u64 * self.every) as f64 / 60.0
     }
 }
 
@@ -112,5 +144,29 @@ mod tests {
             rw.record(&m);
         }
         assert_eq!(rw.seconds(), SECONDS as f64);
+    }
+
+    #[test]
+    fn the_gba_stack_keeps_about_ten_seconds() {
+        let mut rw = Rewind::gba();
+        for f in 0..(GBA_SECONDS * 60 + 100) {
+            rw.record_with(f, || vec![0; 16]);
+        }
+        assert_eq!(rw.seconds(), GBA_SECONDS as f64);
+        assert!(rw.pop().is_some());
+    }
+
+    #[test]
+    fn record_with_only_snapshots_when_due() {
+        let mut rw = Rewind::gba();
+        let mut calls = 0;
+        for f in 0..17 {
+            rw.record_with(f, || {
+                calls += 1;
+                vec![]
+            });
+        }
+        // frames 0, 8 and 16
+        assert_eq!(calls, 3);
     }
 }

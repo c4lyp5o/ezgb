@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **Game Boy Advance window UI.** The window front end runs `.gba` games:
+  the browser lists them, the 240x160 picture is doubled into the UI surface,
+  keyboard and gamepad drive the A/B/Select/Start/L/R keys, save states and
+  the battery file work, and `--window` works from the command line.
 - **Cheat codes.** `src/cheat.rs` reads GameShark (`01FF16D0`, one byte
   written to RAM before every frame) and Game Genie codes (`0A1-B9F`, the
   nine-digit `DD2-103-ACB` with a compare byte too; decoded against the
@@ -23,8 +27,8 @@
   dispatch, a scanline PPU for bitmap modes 0, 3 and 4, and HLE for the BIOS
   SWIs the test ROMs use (Div, Sqrt, CpuSet, CpuFastSet, VBlankIntrWait).
   Save states use the `EZGBAST01` format. Not there yet: the GBA sound
-  channels, DMA transfers, OBJ rendering, cartridge save types other than
-  the SRAM window, and the window UI for `.gba`.
+  channels, DMA transfers, OBJ rendering and cartridge save types other than
+  the SRAM window.
 - **`--rom x.gba`** on the command line, with `--frames`, `--dump`,
   `--save-state` / `--load-state`, `--save-ram` and `--load-ram` as for Game
   Boy ROMs.
@@ -35,6 +39,12 @@
   size matches).
 - **A bare double-click with no arguments** opens the launcher, and the
   Windows console window is hidden like ezsnes.
+- **The pause menu stayed on the launcher.** Opening the pause menu with Esc
+  did not set the screen to `Paused`, so the next frame bounced to the
+  launcher over the game. Fixed; the smoke test checks the game shows behind
+  the menu.
+- **The zip reader** now accepts Game Boy Advance ROMs up to 32 MiB (it was
+  capped at 8 MiB, the Game Boy size).
 - **Controls from the pause menu** closed to the launcher instead of back to
   the paused game.
 - **CGB speed switch.** Writing `KEY1` now only arms the switch; `STOP`

@@ -7,9 +7,9 @@
 
 use std::path::Path;
 
-/// A Game Boy image tops out at 8 MiB; anything bigger is refused before
-/// it is inflated.
-const MAX_ROM: usize = 8 * 1024 * 1024;
+/// A Game Boy image tops out at 8 MiB, a Game Boy Advance one at 32 MiB;
+/// anything bigger is refused before it is inflated.
+const MAX_ROM: usize = 32 * 1024 * 1024;
 
 /// The ROM image at `path`, unzipped if it is a zip.
 pub fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -18,6 +18,20 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
         unzip_rom(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     } else {
         Ok(bytes)
+    }
+}
+
+/// Is this image a Game Boy Advance ROM? By extension, or (with none) by the
+/// ARM branch word every GBA cartridge starts with.
+pub fn is_gba(path: &Path, bytes: &[u8]) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("gba") => true,
+        Some("gb") | Some("gbc") => false,
+        _ => bytes.len() >= 4 && bytes[3] == 0xea,
     }
 }
 

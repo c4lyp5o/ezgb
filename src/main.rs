@@ -40,21 +40,10 @@ fn run() -> Result<(), String> {
         None => return Err("no ROM given (--rom <PATH>)".to_string()),
     };
     let bytes = romzip::read(&rom)?;
-    let ext = rom
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("gba") => run_gba(&opts, &rom, &bytes),
-        Some("gb") | Some("gbc") => run_gb(&opts, &rom, &bytes),
-        _ => {
-            // No extension: a 0x08000000 branch word is a GBA image.
-            if bytes.len() >= 4 && bytes[3] == 0xea {
-                run_gba(&opts, &rom, &bytes)
-            } else {
-                run_gb(&opts, &rom, &bytes)
-            }
-        }
+    if romzip::is_gba(&rom, &bytes) {
+        run_gba(&opts, &rom, &bytes)
+    } else {
+        run_gb(&opts, &rom, &bytes)
     }
 }
 
@@ -195,6 +184,15 @@ fn run_gba(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), St
         if !opts.quiet {
             eprintln!("ezgb: loaded state {}", path.display());
         }
+    }
+    if opts.window {
+        let fps = opts.fps.unwrap_or(ezgb::pace::GB_FPS);
+        ezgb::present::run_window_gba(&mut gba, opts.frames, opts.scale, fps, opts.filter)?;
+        if let Some(path) = &opts.save_ram {
+            std::fs::write(path, &gba.bus.cart.sram)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        return Ok(());
     }
     let frames = if opts.frames == 0 { 1 } else { opts.frames };
     for _ in 0..frames {

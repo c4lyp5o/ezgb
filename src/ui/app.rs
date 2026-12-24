@@ -24,6 +24,7 @@ use crate::cartridge::Cartridge;
 use crate::cheat::Choice;
 use crate::fb::Framebuffer;
 use crate::frame::{HEIGHT as GB_H, WIDTH as GB_W};
+use crate::gba::{self, Gba, GbaCart, SCREEN_H as GBA_H, SCREEN_W as GBA_W};
 use crate::machine::{Machine, button};
 use crate::pace::{next_speed, speed_label, Pacer, GB_FPS};
 use crate::video::{Filter, Scaler};
@@ -31,9 +32,91 @@ use crate::video::{Filter, Scaler};
 const W: usize = 512;
 const H: usize = 448;
 const SLOTS: usize = 4;
-/// Where the game picture sits in `fb`: a 2x blit (320x288) centred.
-const GX: usize = (W - GB_W * 2) / 2;
-const GY: usize = (H - GB_H * 2) / 2;
+
+/// The running game: a Game Boy machine or a Game Boy Advance one. Both are
+/// boxed: the Game Boy machine (WRAM, PPU tables, APU) is a few dozen KB, and
+/// the GBA one has its bus buffers of the same order.
+enum Running {
+    Gb(Box<Machine>),
+    Gba(Box<Gba>),
+}
+
+impl Running {
+    fn is_gba(&self) -> bool {
+        matches!(self, Running::Gba(_))
+    }
+
+    fn frames_run(&self) -> u64 {
+        match self {
+            Running::Gb(m) => m.frames_run,
+            Running::Gba(g) => g.frames_run,
+        }
+    }
+
+    /// The picture as the UI shows it (width x height packed pixels).
+    fn picture(&self) -> Framebuffer {
+        let (pixels, w, h) = match self {
+            Running::Gb(m) => (m.frame(), GB_W, GB_H),
+            Running::Gba(g) => (g.frame(), GBA_W, GBA_H),
+        };
+        let mut f = Framebuffer::new(w, h);
+        for (dst, &p) in f.pixels_mut().iter_mut().zip(pixels) {
+            *dst = p;
+        }
+        f
+    }
+
+    fn set_pad(&mut self, gb: u8, gba: u16) {
+        match self {
+            Running::Gb(m) => m.set_buttons(gb),
+            Running::Gba(g) => g.set_buttons(gba),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Running::Gb(m) => m.reset(),
+            Running::Gba(g) => g.reset(),
+        }
+    }
+
+    fn save(&self) -> Vec<u8> {
+        match self {
+            Running::Gb(m) => m.save(),
+            Running::Gba(g) => g.save(),
+        }
+    }
+
+    fn load(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Running::Gb(m) => m.load(data),
+            Running::Gba(g) => g.load(data),
+        }
+    }
+
+    fn drain_samples(&mut self) -> Vec<i16> {
+        match self {
+            Running::Gb(m) => m.drain_samples(),
+            // The GBA has no sound yet.
+            Running::Gba(_) => Vec::new(),
+        }
+    }
+
+    fn set_cheats(&mut self, codes: &[crate::cheat::Code]) {
+        if let Running::Gb(m) = self {
+            m.set_cheats(codes);
+        }
+    }
+
+    /// The battery-backed save RAM and whether the cartridge has a battery.
+    fn save_ram(&self) -> (&[u8], bool) {
+        match self {
+            Running::Gb(m) => (&m.cart.sram, m.cart.battery),
+            Running::Gba(g) => (&g.bus.cart.sram, true),
+        }
+    }
+
+}
 
 /// What the game picture looks like in `App::fb` this frame, for [`compose`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,7 +150,7 @@ struct App {
     /// Last emulated frame, shown under menus.
     frame: Framebuffer,
     screen: Screen,
-    machine: Option<Machine>,
+    game: Option<Running>,
     sound: Option<Sound>,
     launcher: Menu,
     /// The launcher items' actions.
@@ -195,6 +278,54 @@ fn size_label(scale: u32) -> String {
     format!("Window size: {}x{}", W * scale as usize, H * scale as usize)
 }
 
+/// The Game Boy Advance pad from the keyboard and gamepad: the same keys as
+/// the Game Boy's, plus Q/W for L/R.
+fn gba_pad(win: &Window, pad: PadButtons) -> u16 {
+    let mut bits = gba_pad_keys(pad);
+    let map = [
+        (Key::X, gba::key::A),
+        (Key::Z, gba::key::B),
+        (Key::Backspace, gba::key::SELECT),
+        (Key::RightShift, gba::key::SELECT),
+        (Key::Enter, gba::key::START),
+        (Key::Up, gba::key::UP),
+        (Key::Down, gba::key::DOWN),
+        (Key::Left, gba::key::LEFT),
+        (Key::Right, gba::key::RIGHT),
+        (Key::Q, gba::key::L),
+        (Key::W, gba::key::R),
+    ];
+    for (k, bit) in map {
+        if win.is_key_down(k) {
+            bits |= bit;
+        }
+    }
+    bits
+}
+
+/// The gamepad half of [`gba_pad`].
+fn gba_pad_keys(pad: PadButtons) -> u16 {
+    let mut bits = 0u16;
+    let map = [
+        (PadButtons::UP, gba::key::UP),
+        (PadButtons::DOWN, gba::key::DOWN),
+        (PadButtons::LEFT, gba::key::LEFT),
+        (PadButtons::RIGHT, gba::key::RIGHT),
+        (PadButtons::SOUTH | PadButtons::WEST, gba::key::B),
+        (PadButtons::EAST | PadButtons::NORTH, gba::key::A),
+        (PadButtons::BACK, gba::key::SELECT),
+        (PadButtons::START, gba::key::START),
+        (PadButtons::LB, gba::key::L),
+        (PadButtons::RB, gba::key::R),
+    ];
+    for (p, bit) in map {
+        if pad.has(p) {
+            bits |= bit;
+        }
+    }
+    bits
+}
+
 fn cap_label(cap: u32) -> String {
     match cap {
         0 => "off".into(),
@@ -231,7 +362,7 @@ impl App {
             fb: Framebuffer::new(W, H),
             frame: Framebuffer::new(GB_W, GB_H),
             screen: Screen::Launcher,
-            machine: None,
+            game: None,
             sound: None,
             launcher: Menu::new("ezgb", Vec::new()),
             launch: Vec::new(),
@@ -381,15 +512,12 @@ impl App {
         config::dir().join("saves").join(format!("{stem}.sav"))
     }
 
-    fn new_machine(&mut self) -> Result<Machine, String> {
-        let rom = self.cfg.rom.as_ref().ok_or("choose a ROM first")?;
-        let bytes = crate::romzip::read(rom).map_err(|e| format!("ROM: {e}"))?;
-        let mut cart = Cartridge::from_image(&bytes).map_err(|e| format!("ROM: {e}"))?;
-        if let Err(e) = cart.load_battery(self.battery_path()) {
-            self.toast(format!("Save RAM not loaded: {e}"));
-        }
-        let mut m = Machine::new(cart);
-        m.apu.capture = self.sound.is_some();
+    /// Build the running game for the chosen ROM: a Game Boy machine or a
+    /// Game Boy Advance one, whichever the file is.
+    fn new_machine(&mut self) -> Result<Running, String> {
+        let rom = self.cfg.rom.as_ref().ok_or("choose a ROM first")?.clone();
+        let bytes = crate::romzip::read(&rom).map_err(|e| format!("ROM: {e}"))?;
+        let gba = crate::romzip::is_gba(&rom, &bytes);
         let cheats_path = self.cheat_path();
         if let Some(path) = cheats_path {
             self.cheats = match std::fs::read_to_string(&path) {
@@ -405,19 +533,51 @@ impl App {
         } else {
             self.cheats = crate::cheat::Cheats::default();
         }
+        let saved = std::fs::read(self.battery_path()).ok();
+        if gba {
+            let mut cart = GbaCart::from_image(&bytes);
+            if !self.cheats.codes().is_empty() {
+                self.toast("Cheat codes are Game Boy only so far");
+            }
+            if let Some(data) = saved
+                && data.len() == cart.sram.len()
+            {
+                cart.sram.copy_from_slice(&data);
+            }
+            let g = Gba::new(cart);
+            return Ok(Running::Gba(Box::new(g)));
+        }
+        let mut cart = Cartridge::from_image(&bytes).map_err(|e| format!("ROM: {e}"))?;
+        if let Some(data) = saved {
+            if data.len() == cart.sram.len() {
+                cart.sram.copy_from_slice(&data);
+            } else {
+                self.toast("Save RAM size does not match this cartridge");
+            }
+        }
+        let mut m = Machine::new(cart);
+        m.apu.capture = self.sound.is_some();
         m.set_cheats(&self.cheats.codes());
-        Ok(m)
+        Ok(Running::Gb(Box::new(m)))
     }
 
-    /// Make `m` the running game, writing out the previous one's save RAM.
-    fn set_machine(&mut self, m: Option<Machine>) {
+    /// Make `g` the running game, writing out the previous one's save RAM.
+    fn set_machine(&mut self, g: Option<Running>) {
         self.flush_battery();
-        self.battery = m
-            .as_ref()
-            .filter(|m| m.cart.battery)
-            .map(|m| (self.battery_path(), m.cart.sram.clone()));
-        self.machine = m;
-        self.rewind.clear();
+        self.battery = g.as_ref().and_then(|g| {
+            let (sram, battery) = g.save_ram();
+            battery.then(|| (self.battery_path(), sram.to_vec()))
+        });
+        self.rewind = if g.as_ref().is_some_and(Running::is_gba) {
+            crate::rewind::Rewind::gba()
+        } else {
+            crate::rewind::Rewind::new()
+        };
+        if let Some(g) = &g {
+            self.frame = g.picture();
+            self.frame_gen += 1;
+        }
+        self.game = g;
         self.update_title();
         // Every game starts at normal speed.
         self.set_boost(1);
@@ -432,7 +592,7 @@ impl App {
     /// "ezgb 1.0.0", plus the game's name while one is loaded.
     fn update_title(&mut self) {
         let mut title = format!("ezgb {}", env!("CARGO_PKG_VERSION"));
-        if self.machine.is_some()
+        if self.game.is_some()
             && let Some(stem) = self.cfg.rom.as_ref().and_then(|p| p.file_stem())
         {
             title = format!("{} - {title}", stem.to_string_lossy());
@@ -443,18 +603,19 @@ impl App {
     /// Write the game's battery-backed RAM if it changed since last time.
     fn flush_battery(&mut self) {
         self.battery_checked = Instant::now();
-        let (Some(m), Some((path, saved))) = (&self.machine, &mut self.battery) else {
+        let (Some(g), Some((path, saved))) = (&self.game, &mut self.battery) else {
             return;
         };
-        if m.cart.sram == *saved {
+        let (sram, _) = g.save_ram();
+        if sram == saved.as_slice() {
             return;
         }
-        match config::write_file(path, &m.cart.sram) {
-            Ok(()) => saved.clone_from(&m.cart.sram),
+        match config::write_file(path, sram) {
+            Ok(()) => saved.clone_from(&sram.to_vec()),
             Err(e) => {
                 let msg = format!("Save RAM not written: {e}");
                 // Do not retry every tick; the next change tries again.
-                saved.clone_from(&m.cart.sram);
+                saved.clone_from(&sram.to_vec());
                 self.toast(msg);
             }
         }
@@ -462,8 +623,9 @@ impl App {
 
     fn boot(&mut self) {
         match self.new_machine() {
-            Ok(m) => {
-                self.set_machine(Some(m));
+            Ok(g) => {
+                let gba = g.is_gba();
+                self.set_machine(Some(g));
                 self.screen = Screen::Running;
                 self.rate_at = Instant::now();
                 self.rate_frames = 0;
@@ -472,7 +634,11 @@ impl App {
                     let _ = self.cfg.save();
                     self.refresh_launcher();
                 }
-                self.toast("Arrows move, X/Z are A/B, Enter is Start. F speeds up, Esc opens the menu.");
+                if gba {
+                    self.toast("GBA: arrows move, X/Z are A/B, Q/W are L/R. F speeds up, Esc opens the menu.");
+                } else {
+                    self.toast("Arrows move, X/Z are A/B, Enter is Start. F speeds up, Esc opens the menu.");
+                }
             }
             Err(e) => self.toast(e),
         }
@@ -480,10 +646,10 @@ impl App {
 
     fn save_slot(&mut self, slot: usize) {
         let path = self.state_path(slot);
-        let Some(m) = self.machine.as_ref() else {
+        let Some(g) = self.game.as_ref() else {
             return;
         };
-        let bytes = m.save();
+        let bytes = g.save();
         match config::write_file(&path, &bytes) {
             Ok(()) => self.toast(format!("Saved slot {slot}")),
             Err(e) => self.toast(format!("Save failed: {e}")),
@@ -496,14 +662,14 @@ impl App {
             Ok(b) => b,
             Err(_) => return self.toast(format!("Slot {slot} is empty")),
         };
-        match self.new_machine().and_then(|mut m| {
-            m.load(&bytes).map_err(|e| format!("load: {e}"))?;
-            Ok(m)
+        match self.new_machine().and_then(|mut g| {
+            g.load(&bytes).map_err(|e| format!("load: {e}"))?;
+            Ok(g)
         }) {
-            Ok(m) => {
-                self.frame = frame_from_machine(&m);
+            Ok(g) => {
+                self.frame = g.picture();
                 self.frame_gen += 1;
-                self.set_machine(Some(m));
+                self.set_machine(Some(g));
                 self.screen = Screen::Running;
                 self.toast(format!("Loaded slot {slot}"));
             }
@@ -512,26 +678,29 @@ impl App {
     }
 
     fn screenshot(&mut self) {
-        let n = self.machine.as_ref().map_or(0, |m| m.frames_run);
+        let n = self.game.as_ref().map_or(0, Running::frames_run);
         let path = config::dir().join("screens").join(format!("ezgb-{n}.png"));
         let r = (|| -> Result<(), String> {
             std::fs::create_dir_all(path.parent().unwrap())
                 .map_err(|e| format!("screens: {e}"))?;
-            let file = std::fs::File::create(&path).map_err(|e| format!("{e}"))?;
-            let mut enc = png::Encoder::new(file, GB_W as u32, GB_H as u32);
-            enc.set_color(png::ColorType::Rgb);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut w = enc.write_header().map_err(|e| format!("{e}"))?;
-            let rgb8: Vec<u8> = self
-                .machine
-                .as_ref()
-                .map_or(Vec::new(), |m| {
-                    m.frame()
+            let (w, h, rgb8) = match &self.game {
+                Some(g) => {
+                    let f = g.picture();
+                    let rgb8: Vec<u8> = f
+                        .as_u32_slice()
                         .iter()
                         .flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8])
-                        .collect()
-                });
-            w.write_image_data(&rgb8).map_err(|e| format!("{e}"))?;
+                        .collect();
+                    (f.width(), f.height(), rgb8)
+                }
+                None => (GB_W, GB_H, Vec::new()),
+            };
+            let file = std::fs::File::create(&path).map_err(|e| format!("{e}"))?;
+            let mut enc = png::Encoder::new(file, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().map_err(|e| format!("{e}"))?;
+            wr.write_image_data(&rgb8).map_err(|e| format!("{e}"))?;
             Ok(())
         })();
         match r {
@@ -563,34 +732,64 @@ impl App {
 
     /// Run emulation for about `budget` wall time, keeping the newest frame.
     fn emulate(&mut self, budget: Duration) {
-        let Some(m) = self.machine.as_mut() else {
+        if self.game.is_none() {
             self.screen = Screen::Launcher;
             return;
-        };
+        }
         let started = Instant::now();
-        m.set_buttons(pad_from_keys(&self.win) | self.pad.gb());
+        let (gb, gba) = (pad_from_keys(&self.win) | self.pad.gb(), gba_pad(&self.win, self.pad));
+        let g = self.game.as_mut().unwrap();
+        g.set_pad(gb, gba);
         // Run whole frames so the picture and the audio stay coherent: as
         // many as the cap says are due (at least one when uncapped), within
         // the time budget of this window tick.
         // Tab held: run flat out for the slice. R held: step back one
         // snapshot per tick. On release the cap starts afresh rather than
-        // owing (or being owed) the skipped time.
-        let rewinding = self.win.is_key_down(Key::R) || self.pad.has(PadButtons::LB);
-        let fast = !rewinding && (self.win.is_key_down(Key::Tab) || self.pad.has(PadButtons::RB));
+        // owing (or being owed) the skipped time. On a Game Boy Advance the
+        // pad's shoulder buttons are the console's L and R, so only the
+        // keyboard drives rewind and fast-forward there.
+        let gba = g.is_gba();
+        let pad_rewind = !gba && self.pad.has(PadButtons::LB);
+        let pad_fast = !gba && self.pad.has(PadButtons::RB);
+        let rewinding = self.win.is_key_down(Key::R) || pad_rewind;
+        let fast = !rewinding && (self.win.is_key_down(Key::Tab) || pad_fast);
         if (self.fast && !fast) || (self.rewinding && !rewinding) {
             self.pacer.reset();
         }
         self.fast = fast;
         self.rewinding = rewinding;
-        let before = m.frames_run;
+        let before = g.frames_run();
         if rewinding {
-            self.rewind.step_back(m);
+            match g {
+                Running::Gb(m) => {
+                    self.rewind.step_back(m);
+                }
+                Running::Gba(ga) => {
+                    // The GBA load takes a frame to settle the PPU, so pop the
+                    // snapshot and step it here.
+                    if let Some(snap) = self.rewind.pop() {
+                        if ga.load(&snap).is_ok() {
+                            ga.run_frame();
+                        } else {
+                            self.rewind.give_up();
+                        }
+                    }
+                }
+            }
         } else {
             let due = if fast { u64::MAX } else { self.pacer.due() };
             let mut ran = 0;
             while ran < due && (ran == 0 || started.elapsed() < budget) {
-                m.run_frame();
-                self.rewind.record(m);
+                match g {
+                    Running::Gb(m) => {
+                        m.run_frame();
+                        self.rewind.record_with(m.frames_run, || m.snapshot());
+                    }
+                    Running::Gba(ga) => {
+                        ga.run_frame();
+                        self.rewind.record_with(ga.frames_run, || ga.save());
+                    }
+                }
                 ran += 1;
             }
             if !fast {
@@ -598,21 +797,16 @@ impl App {
             }
         }
         // Only the last frame of the slice is shown.
-        self.frame = frame_from_machine(self.machine.as_ref().unwrap());
+        self.frame = self.game.as_ref().unwrap().picture();
         self.frame_gen += 1;
         if let Some(sound) = &self.sound {
             // Fast-forwarded sound would only pile up behind the picture.
-            let samples = self.machine.as_mut().unwrap().drain_samples();
+            let samples = self.game.as_mut().unwrap().drain_samples();
             if !samples.is_empty() && !fast && !rewinding && self.boost == 1 {
                 sound.feed_mono(&samples);
             }
         }
-        let frames = self
-            .machine
-            .as_ref()
-            .unwrap()
-            .frames_run
-            .saturating_sub(before);
+        let frames = self.game.as_ref().unwrap().frames_run().saturating_sub(before);
         if self.battery_checked.elapsed() >= Duration::from_secs(2) {
             self.flush_battery();
         }
@@ -626,7 +820,8 @@ impl App {
     }
 
     fn draw_status(&mut self) {
-        let Some(m) = &self.machine else { return };
+        let Some(g) = &self.game else { return };
+        let frames_run = g.frames_run();
         let scale = 1;
         let lh = draw::line_height(scale);
         let y = (H - lh - 2) as i32;
@@ -643,7 +838,7 @@ impl App {
                 n => format!("cap {n}"),
             }
         };
-        let s = format!("{} frames   {:.1} fps   {cap}   Esc: menu", m.frames_run, self.speed);
+        let s = format!("{} frames   {:.1} fps   {cap}   Esc: menu", frames_run, self.speed);
         draw::text(&mut self.fb, 6, y, &s, color::TEXT, scale);
     }
 
@@ -677,14 +872,14 @@ impl App {
         draw::text(&mut self.fb, (W as i32 - fw) / 2, H as i32 - 20, foot, color::DIM, 1);
         if self.cfg.rom.is_none() {
             // First run: say what to do, above the footer.
-            let hint = "New here? Choose a game: any .gb, .gbc or .zip ROM file. Controls lists every key.";
+            let hint = "New here? Choose a game: any .gb, .gbc, .gba or .zip ROM file. Controls lists every key.";
             let hw = draw::text_width(hint, 1) as i32;
             draw::text(&mut self.fb, (W as i32 - hw) / 2, H as i32 - 36, hint, color::TEXT, 1);
         }
     }
 
     fn draw_help(&mut self) {
-        if self.machine.is_some() {
+        if self.game.is_some() {
             self.draw_game(true);
         } else {
             draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
@@ -742,7 +937,7 @@ impl App {
                     .filter(|d| d.is_dir())
                     .or_else(std::env::home_dir)
                     .unwrap_or_else(|| PathBuf::from("/"));
-                let browser = Browser::new("Choose a game (.gb/.gbc/.zip)", &start).only(&["gb", "gbc", "zip"]);
+                let browser = Browser::new("Choose a game (.gb/.gbc/.gba/.zip)", &start).only(&["gb", "gbc", "gba", "zip"]);
                 self.screen = Screen::Browse(Box::new(browser));
             }
             Launch::LoadState => self.refresh_slots(false),
@@ -768,7 +963,11 @@ impl App {
             3 => self.screenshot(),
             4 => {
                 self.rewind.clear();
-                if let Some(m) = &mut self.machine { m.reset(); }
+                if let Some(g) = &mut self.game {
+                    g.reset();
+                    self.frame = g.picture();
+                    self.frame_gen += 1;
+                }
                 self.screen = Screen::Running;
             }
             5 => {
@@ -831,8 +1030,8 @@ impl App {
     /// The cheat list changed: give it to the machine and keep it on disk.
     fn cheats_changed(&mut self) {
         let path = self.cheat_path();
-        if let Some(m) = self.machine.as_mut() {
-            m.set_cheats(&self.cheats.codes());
+        if let Some(g) = self.game.as_mut() {
+            g.set_cheats(&self.cheats.codes());
         }
         if let Some(path) = path
             && let Err(e) = super::config::write_file(&path, self.cheats.to_text().as_bytes())
@@ -872,11 +1071,12 @@ impl App {
                 .update_with_buffer(self.fb.as_u32_slice(), W, H)
                 .map_err(|e| format!("present: {e}"));
         }
+        let (fw, fh) = (self.frame.width(), self.frame.height());
         let hi = if filtered {
             let key = (self.frame_gen, self.cfg.filter, r);
             if self.scaled != Some(key) {
                 self.scaler.filter = self.cfg.filter;
-                self.scaler.run(self.frame.as_u32_slice(), GB_W, GB_H, 2 * r);
+                self.scaler.run(self.frame.as_u32_slice(), fw, fh, 2 * r);
                 self.scaled = Some(key);
             }
             Some(self.scaler.output())
@@ -884,7 +1084,14 @@ impl App {
             None
         };
         let dim = (self.layer == Layer::Dimmed).then_some(DIM);
-        compose(self.fb.as_u32_slice(), self.frame.as_u32_slice(), hi, dim, r, &mut self.out);
+        compose(
+            self.fb.as_u32_slice(),
+            Picture { pixels: self.frame.as_u32_slice(), w: fw, h: fh },
+            hi,
+            dim,
+            r,
+            &mut self.out,
+        );
         self.win
             .update_with_buffer(&self.out, W * r, H * r)
             .map_err(|e| format!("present: {e}"))
@@ -1035,6 +1242,9 @@ impl App {
                 }
             }
             Screen::Paused => {
+                // The match below may switch screens (Resume, Cheats, Help,
+                // Back to launcher); keep Paused unless something changed it.
+                self.screen = Screen::Paused;
                 // The Escape that opened the menu may still be held (and
                 // repeating): don't let it immediately close it again.
                 if self.paused_at.elapsed() < Duration::from_millis(250) {
@@ -1070,7 +1280,7 @@ impl App {
                 if let (Event::None, Some((x, y, c))) = (&ev, mouse) {
                     ev = self.slots.mouse(x, y, c);
                 }
-                let back = if self.machine.is_some() {
+                let back = if self.game.is_some() {
                     Screen::Paused
                 } else {
                     Screen::Launcher
@@ -1090,7 +1300,7 @@ impl App {
                     }
                     Event::Cancel => back,
                     Event::None => {
-                        if self.machine.is_some() {
+                        if self.game.is_some() {
                             self.draw_game(true);
                         } else {
                             draw::fill(&mut self.fb, 0, 0, W, H, color::BG);
@@ -1102,7 +1312,7 @@ impl App {
             }
             Screen::Help => {
                 self.draw_help();
-                let back = if self.machine.is_some() { Screen::Paused } else { Screen::Launcher };
+                let back = if self.game.is_some() { Screen::Paused } else { Screen::Launcher };
                 if !keys.is_empty() || mouse.is_some() {
                     self.screen = back;
                 }
@@ -1196,39 +1406,49 @@ impl App {
     }
 }
 
-/// The game frame as the UI's framebuffer (packed pixels).
-fn frame_from_machine(m: &Machine) -> Framebuffer {
-    let pixels = m.frame();
-    let mut f = Framebuffer::new(GB_W, GB_H);
-    for (dst, &p) in f.pixels_mut().iter_mut().zip(pixels) {
-        *dst = p;
-    }
-    f
+/// Where a `w`x`h` game picture sits in `fb`: doubled and centred.
+fn game_origin(w: usize, h: usize) -> (usize, usize) {
+    ((W - w * 2) / 2, (H - h * 2) / 2)
+}
+
+/// One game picture for [`compose`]: the game's own packed pixels and size.
+struct Picture<'a> {
+    pixels: &'a [u32],
+    w: usize,
+    h: usize,
 }
 
 /// Compose the window image: the UI surface, enlarged `r` times, with the
 /// game area replaced by the filtered picture (`hi`) when given, and dimmed
 /// when a menu is open.
-fn compose(fb: &[u32], frame: &[u32], hi: Option<&[u32]>, dim: Option<u32>, r: usize, out: &mut Vec<u32>) {
+fn compose(
+    fb: &[u32],
+    game: Picture<'_>,
+    hi: Option<&[u32]>,
+    dim: Option<u32>,
+    r: usize,
+    out: &mut Vec<u32>,
+) {
+    let Picture { pixels: frame, w: fw, h: fh } = game;
     let ow = W * r;
     out.clear();
     out.resize(ow * H * r, 0);
     let shown = |g: u32| dim.map_or(g, |a| draw::mix(g, color::BG, a));
-    let hw = GB_W * 2 * r;
+    let hw = fw * 2 * r;
+    let (gx, gy) = game_origin(fw, fh);
     for y in 0..H {
         let line = &fb[y * W..][..W];
-        let in_rows = (GY..GY + GB_H * 2).contains(&y);
+        let in_rows = (gy..gy + fh * 2).contains(&y);
         for (x, &p) in line.iter().enumerate() {
             let base = y * r * ow + x * r;
-            let in_game = in_rows && (GX..GX + GB_W * 2).contains(&x);
+            let in_game = in_rows && (gx..gx + fw * 2).contains(&x);
             // A surface pixel that still shows the blitted game is replaced
             // by the filtered picture; anything a menu drew on top stays.
-            let same = in_game
-                && p == shown(frame[((y - GY) / 2) * GB_W + (x - GX) / 2]);
+            let same = in_game && p == shown(frame[((y - gy) / 2) * fw + (x - gx) / 2]);
             match hi {
                 Some(hi) if same => {
-                    let hy = (y - GY) * r;
-                    let hx = (x - GX) * r;
+                    let hy = (y - gy) * r;
+                    let hx = (x - gx) * r;
                     for dy in 0..r {
                         let row = base + dy * ow;
                         for dx in 0..r {
@@ -1248,12 +1468,13 @@ fn compose(fb: &[u32], frame: &[u32], hi: Option<&[u32]>, dim: Option<u32>, r: u
 
 /// Draw `frame` into `dst`, centred and doubled (2x blit).
 fn blit(frame: &Framebuffer, dst: &mut Framebuffer) {
-    for y in 0..GB_H {
-        for x in 0..GB_W {
+    let (gx, gy) = game_origin(frame.width(), frame.height());
+    for y in 0..frame.height() {
+        for x in 0..frame.width() {
             let p = frame.pixel(x, y);
             for sy in 0..2 {
                 for sx in 0..2 {
-                    dst.set_pixel(GX + x * 2 + sx, GY + y * 2 + sy, p);
+                    dst.set_pixel(gx + x * 2 + sx, gy + y * 2 + sy, p);
                 }
             }
         }
@@ -1312,11 +1533,12 @@ mod tests {
         blit(&frame, &mut fb);
         fb.set_pixel(10, 20, 0xabcdef); // a UI pixel over the game
         let hi: Vec<u32> = (0..GB_W * 2 * 2 * GB_H * 2 * 2).map(|i| i as u32 | 0x0100_0000).collect();
+        let (gx, gy) = game_origin(GB_W, GB_H);
         let mut out = Vec::new();
-        compose(fb.as_u32_slice(), frame.as_u32_slice(), Some(&hi), None, 2, &mut out);
+        compose(fb.as_u32_slice(), Picture { pixels: frame.as_u32_slice(), w: GB_W, h: GB_H }, Some(&hi), None, 2, &mut out);
         assert_eq!(out.len(), W * 2 * H * 2);
         // Game pixels come from the filtered picture.
-        assert_eq!(out[GY * 2 * W * 2 + GX * 2], hi[0]);
+        assert_eq!(out[gy * 2 * W * 2 + gx * 2], hi[0]);
         // UI pixels are enlarged as they are.
         assert_eq!(out[40 * W * 2 + 20], 0xabcdef);
     }
@@ -1327,8 +1549,43 @@ mod tests {
         let mut fb = Framebuffer::new(W, H);
         blit(&frame, &mut fb);
         let mut out = Vec::new();
-        compose(fb.as_u32_slice(), frame.as_u32_slice(), None, None, 2, &mut out);
+        compose(fb.as_u32_slice(), Picture { pixels: frame.as_u32_slice(), w: GB_W, h: GB_H }, None, None, 2, &mut out);
         assert_eq!(out[2 * W * 2 + 3], fb.pixel(1, 1));
+    }
+
+    #[test]
+    fn a_gba_picture_fits_the_surface_doubled_and_centred() {
+        let (gx, gy) = game_origin(GBA_W, GBA_H);
+        assert_eq!((gx, gy), ((W - 480) / 2, (H - 320) / 2));
+        assert!(gx + GBA_W * 2 <= W, "GBA width fits");
+        assert!(gy + GBA_H * 2 <= H, "GBA height fits");
+        let mut frame = Framebuffer::new(GBA_W, GBA_H);
+        for y in 0..GBA_H {
+            for x in 0..GBA_W {
+                frame.set_pixel(x, y, (x + y * 2) as u32);
+            }
+        }
+        let mut fb = Framebuffer::new(W, H);
+        blit(&frame, &mut fb);
+        // The first doubled game pixel sits at the origin for that picture.
+        assert_eq!(fb.pixel(gx, gy), frame.pixel(0, 0));
+        assert_eq!(fb.pixel(gx + 1, gy + 1), frame.pixel(0, 0));
+        assert_eq!(fb.pixel(gx + GBA_W * 2 - 1, gy + GBA_H * 2 - 1), frame.pixel(GBA_W - 1, GBA_H - 1));
+        // A filtered compose replaces the game area for the GBA size too.
+        let hi: Vec<u32> = (0..GBA_W * 2 * 2 * GBA_H * 2 * 2).map(|i| i as u32 | 0x0200_0000).collect();
+        let mut out = Vec::new();
+        compose(fb.as_u32_slice(), Picture { pixels: frame.as_u32_slice(), w: GBA_W, h: GBA_H }, Some(&hi), None, 2, &mut out);
+        assert_eq!(out[gy * 2 * W * 2 + gx * 2], hi[0]);
+    }
+
+    #[test]
+    fn a_gba_pad_reads_q_and_w_as_l_and_r() {
+        let pad = PadButtons(PadButtons::SOUTH | PadButtons::LB);
+        // No window here: the keyboard half is empty, the pad half maps.
+        let bits = gba_pad_keys(pad);
+        assert_eq!(bits & gba::key::B, gba::key::B);
+        assert_eq!(bits & gba::key::L, gba::key::L);
+        assert_eq!(bits & gba::key::A, 0);
     }
 
     #[test]

@@ -105,6 +105,7 @@ Not working? See [Not working?](#not-working)
 | Arrows | D-pad |
 | X / Z | A / B |
 | Enter / Backspace | Start / Select |
+| Q / W | L / R (Game Boy Advance) |
 | F | Speed: normal, x2, x4, x8 |
 | Tab (hold) | Fast-forward, as fast as your computer goes |
 | R (hold) | Rewind, up to 15 seconds |
@@ -118,7 +119,9 @@ lists every key.
 
 A gamepad works without setup. The D-pad or left stick moves. The bottom and
 left buttons are B, the right and top buttons are A. Hold LB to rewind and RB
-to fast-forward. **Back + Start** opens the menu.
+to fast-forward. **Back + Start** opens the menu. On a Game Boy Advance game
+LB and RB are the console's L and R; fast-forward and rewind are the Tab and
+R keys only.
 
 ## Speed up a game
 
@@ -193,7 +196,7 @@ Filters look best at a large **Window size**.
 | *unsupported cartridge mapper 0x..* | The game uses a cartridge chip ezgb does not have yet. See [which games run](DEVELOPER.md#which-games-run). |
 | *ROM header checksum mismatch* | The file is not a Game Boy ROM, or it is damaged. Get a clean copy. |
 | *zip: no .gb, .gbc or .gba file inside* | The zip has no Game Boy or Game Boy Advance ROM in it. Check what is in it. |
-| A `.gba` file shows a black screen or wrong picture | The Game Boy Advance core is early: the CPU, memory map, timers and bitmap modes run the test ROMs, but sound, DMA, sprites and the window UI are not there yet. Use the command line (`ezgb --rom game.gba --frames 600 --dump out.png`). |
+| A `.gba` file shows a black screen or wrong picture | The Game Boy Advance core is early: the CPU, memory map, timers and bitmap modes run the test ROMs, and the window front end runs `.gba` games, but sound, DMA, sprites and mode 1/2 are not there yet. Use the command line (`ezgb --rom game.gba --frames 600 --dump out.png`) if the window shows nothing. |
 | *No sound: none of pacat, pw-cat, aplay works here* (Linux) | Install your desktop's sound tools, for example `sudo apt install pulseaudio-utils`. |
 | The game runs slowly | Choose **Sharp pixels**, or a smaller **Window size**. |
 
