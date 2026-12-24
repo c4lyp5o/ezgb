@@ -4,6 +4,7 @@
 //! [`machine::Machine`].
 
 pub mod apu;
+pub mod arm7;
 pub mod cartridge;
 pub mod cli;
 pub mod cpu;
