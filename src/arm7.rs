@@ -41,6 +41,13 @@ pub trait ArmBus {
     fn fetch32(&mut self, addr: u32) -> u32 {
         self.read32(addr)
     }
+    /// Software interrupt (BIOS SWI) hook. `comment` is the SWI immediate
+    /// (24-bit for ARM, 8-bit for Thumb). Return true if the call was
+    /// emulated (HLE) and execution just continues; false to take the
+    /// normal SVC exception instead.
+    fn swi(&mut self, _comment: u32) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -204,7 +211,33 @@ impl Arm7 {
 
     /// Save a non-FIQ mode's visible r13/r14 into its bank (USR/SYS into
     /// r_user). FIQ is handled by swapping r8-r14 with r_fiq in `switch_mode`.
+    /// Make the User-bank registers visible for an STM^/LDM^ transfer.
+    /// In FIQ mode r8-r14 are swapped with r_fiq (which then holds the user
+    /// values); in every other mode only r13/r14 differ.
+    fn enter_user_bank(&mut self) {
+        if self.mode() == MODE_FIQ {
+            self.swap_fiq();
+        } else {
+            let mode = self.mode();
+            self.save_bank(mode);
+            self.load_bank(MODE_USR);
+        }
+    }
+
+    fn leave_user_bank(&mut self) {
+        if self.mode() == MODE_FIQ {
+            self.swap_fiq();
+        } else {
+            let mode = self.mode();
+            self.load_bank(mode);
+        }
+    }
+
     fn save_bank(&mut self, mode: u32) {
+        if mode == MODE_FIQ {
+            // In FIQ mode r8-r14 are swapped, not banked by save/load.
+            return;
+        }
         match mode {
             MODE_SVC => {
                 self.r_svc[0] = self.r[13];
@@ -230,6 +263,9 @@ impl Arm7 {
     }
 
     fn load_bank(&mut self, mode: u32) {
+        if mode == MODE_FIQ {
+            return;
+        }
         match mode {
             MODE_SVC => {
                 self.r[13] = self.r_svc[0];
@@ -257,7 +293,12 @@ impl Arm7 {
     /// Swap the visible r8-r14 with r_fiq. Entering FIQ this brings the FIQ
     /// bank in and stashes the user's r8-r14; leaving does the reverse.
     fn swap_fiq(&mut self) {
-        self.r[8..15].swap_with_slice(&mut self.r_fiq);
+        // Swap r8-r14 (FIQ's bank) but not r15 (PC).
+        for i in 0..7 {
+            let v = self.r[8 + i];
+            self.r[8 + i] = self.r_fiq[i];
+            self.r_fiq[i] = v;
+        }
     }
 
     /// Change the processor mode, banking the visible registers away and back.
@@ -532,7 +573,7 @@ impl Arm7 {
                 let immediate = group == 1;
                 if !immediate && (instr & 0x90) == 0x90 && (instr & 0x60) == 0 {
                     self.arm_multiply_swap(bus, instr);
-                } else if !immediate && (instr & 0x90) == 0x90 && (instr & 0x60) == 0x20 {
+                } else if !immediate && (instr & 0x90) == 0x90 && (instr & 0x60) != 0 {
                     // Halfword and signed byte data transfer (bits 7-4 = 1011
                     // with bit 5 set, or 11x1 with bit 4 set) — not data proc.
                     self.arm_halfword_transfer(bus, instr);
@@ -551,7 +592,7 @@ impl Arm7 {
             }
             7 => {
                 if instr & (1 << 24) != 0 {
-                    self.arm_swi(bus);
+                    self.arm_swi(bus, instr & 0x00ff_ffff);
                 } else {
                     // Coprocessor (MRC/MCR/CDP): undefined on the GBA.
                     self.undefined();
@@ -568,7 +609,11 @@ impl Arm7 {
         self.exception(0x4, MODE_UND, lr);
     }
 
-    fn arm_swi(&mut self, _bus: &mut impl ArmBus) {
+    fn arm_swi(&mut self, bus: &mut impl ArmBus, comment: u32) {
+        // A bus that knows the BIOS (the GBA) can emulate the call in place.
+        if bus.swi(comment) {
+            return;
+        }
         // SWI: vector 0x8, SVC mode, LR = address after the SWI.
         let lr = self.r[15];
         self.exception(0x8, MODE_SVC, lr);
@@ -646,7 +691,9 @@ impl Arm7 {
         }
         // MSR: 00010 R 10 (mask) (field mask) 0000 0000 Rm  (register)
         //      00110 R 10 (mask) 1111 rot imm8          (immediate)
-        if (instr & 0x0fb0_f000 == 0x0120_f000) || (instr & 0x0fb0_f000 == 0x0320_f000) {
+        let msr_imm = instr & 0x0fb0_f000 == 0x0320_f000;
+        let msr_reg = instr & 0x0fb0_0ff0 == 0x0120_0000;
+        if msr_imm || msr_reg {
             let spsr = instr & (1 << 22) != 0;
             let imm_form = instr & (1 << 25) != 0;
             let operand = if imm_form {
@@ -699,8 +746,11 @@ impl Arm7 {
             let rm = (instr & 0xf) as usize;
             let shift_type = (instr >> 5) & 3;
             let rs = ((instr >> 8) & 0xf) as usize;
-            let amount = self.reg(rs);
-            self.shift_reg(self.reg(rm), shift_type, amount & 0xff, carry_in != 0)
+            // ARM7TDMI: in a register-shifted operand both the value register
+            // and the shift-amount register read PC as +12, not +8.
+            let rm_val = if rm == 15 { self.r[15].wrapping_add(8) } else { self.r[rm] };
+            let amount = if rs == 15 { self.r[15].wrapping_add(8) } else { self.r[rs] };
+            self.shift_reg(rm_val, shift_type, amount & 0xff, carry_in != 0)
         } else {
             let rm = (instr & 0xf) as usize;
             let shift_type = (instr >> 5) & 3;
@@ -708,7 +758,13 @@ impl Arm7 {
             self.shift_imm(self.reg(rm), shift_type, amount, carry_in != 0)
         };
 
-        let a = self.reg(rn);
+        // ARM7TDMI: a register-shifted operand makes every PC read in the
+        // instruction (Rn included) see +12 instead of +8.
+        let a = if rn == 15 && !immediate && instr & (1 << 4) != 0 {
+            self.r[15].wrapping_add(8)
+        } else {
+            self.reg(rn)
+        };
         let (result, carry_out, overflow) = Self::alu(opcode, a, operand2, carry_in);
         let logical = matches!(opcode, 0x0 | 0x1 | 0x8 | 0x9 | 0xc | 0xd | 0xe | 0xf);
 
@@ -725,10 +781,18 @@ impl Arm7 {
         }
 
         if matches!(opcode, 0x8..=0xb) {
+            if s && rd == 15 {
+                // CMP/CMN/TST/TEQ writing the PC and with S set restore the
+                // CPSR from SPSR (mode switch with SPSR_<mode>).
+                let spsr = self.get_spsr();
+                self.write_cpsr(spsr);
+            }
             return; // compare only: no writeback
         }
         if rd == 15 {
             if s {
+                // Data-processing with rd=15 and S: restore CPSR from SPSR
+                // and branch to the result (exception return).
                 let spsr = self.get_spsr();
                 self.write_cpsr(spsr);
             }
@@ -759,9 +823,21 @@ impl Arm7 {
         let use_addr = if p { addr } else { base };
         if l {
             let value = match sh {
-                1 => bus.read16(use_addr & !1) as u32,          // LDRH
+                1 => {
+                    let v = bus.read16(use_addr & !1) as u32;
+                    // Misaligned LDRH rotates right by 8.
+                    if use_addr & 1 != 0 { v.rotate_right(8) } else { v }
+                }
                 2 => bus.read8(use_addr) as i8 as i32 as u32,   // LDRSB
-                3 => bus.read16(use_addr & !1) as i16 as i32 as u32, // LDRSH
+                3 => {
+                    // GBATEK: a misaligned LDRSH behaves like LDRSB, reading
+                    // and sign-extending the byte at the address.
+                    if use_addr & 1 != 0 {
+                        bus.read8(use_addr) as i8 as i32 as u32
+                    } else {
+                        bus.read16(use_addr) as i16 as i32 as u32
+                    }
+                } // LDRSH
                 _ => return, // SWP-ish, handled elsewhere
             };
             if (!p || w) && rn != 15 {
@@ -796,7 +872,10 @@ impl Arm7 {
             let value = if byte {
                 bus.read8(addr) as u32
             } else {
-                bus.read32(addr & !3)
+                // A misaligned SWP reads the aligned word rotated right by
+                // 8 * (addr & 3); the store still lands at the aligned address.
+                let v = bus.read32(addr & !3);
+                v.rotate_right(((addr & 3) * 8) as u32)
             };
             let src = self.reg(rm);
             if byte {
@@ -808,7 +887,9 @@ impl Arm7 {
             if rd != 15 {
                 self.r[rd] = value;
             }
-        } else if instr & 0x0fc0_00f0 == 0x0000_0090 {
+        } else if instr & 0x0f00_00f0 == 0x0000_0090 {
+            // MUL/MLA/UMULL/UMLAL/SMULL/SMLAL: bits 27-24 = 0, bits 7-4 = 1001
+            // (bit 23 picks long, bit 22 signed, bit 21 accumulate).
             // Multiply / multiply-long.
             let a = ((instr >> 21) & 1) != 0; // accumulate
             let s = instr & (1 << 20) != 0;
@@ -827,17 +908,20 @@ impl Arm7 {
                     (prod & 0xffff_ffff, (prod >> 32) as u32)
                 };
                 let lo32 = lo as u32;
+                // RdHi is bits 19-16 (here `rd`), RdLo is bits 15-12 (`rn`).
                 let (acc_lo, acc_hi) = if a {
-                    let sum = lo32 as u64 + self.r[rd] as u64;
-                    (sum as u32, hi.wrapping_add(self.r[rn]).wrapping_add((sum >> 32) as u32))
+                    let sum = lo32 as u64 + self.r[rn] as u64;
+                    (sum as u32, hi.wrapping_add(self.r[rd]).wrapping_add((sum >> 32) as u32))
                 } else {
                     (lo32, hi)
                 };
-                self.r[rn] = acc_hi;
-                self.r[rd] = acc_lo;
+                self.r[rn] = acc_lo;
+                self.r[rd] = acc_hi;
                 if s {
-                    self.set_nz(acc_lo);
-                    self.set_flag(N, false);
+                    // Long multiplies: N = bit 63 (RdHi bit 31), Z = the whole
+                    // 64-bit result is zero.
+                    self.set_flag(N, acc_hi & N != 0);
+                    self.set_flag(Z, acc_lo == 0 && acc_hi == 0);
                 }
             } else {
                 let prod = self.reg(rm).wrapping_mul(self.reg(rs));
@@ -885,7 +969,8 @@ impl Arm7 {
             }
             self.set_reg(rd, value);
         } else {
-            let value = self.reg(rd);
+            // ARM7TDMI stores PC+12 when writing R15.
+            let value = if rd == 15 { self.r[15].wrapping_add(8) } else { self.reg(rd) };
             if b {
                 bus.write8(use_addr, value as u8);
             } else {
@@ -905,15 +990,13 @@ impl Arm7 {
         let l = instr & (1 << 20) != 0; // load
         let rn = ((instr >> 16) & 0xf) as usize;
         let list = instr & 0xffff;
-        let mut count = list.count_ones();
-        // On ARMv4 an empty list moves PC and bumps the base.
-        let list = if list == 0 { 1 << 15 } else { list };
-        if list.count_ones() != count {
-            count = 1;
-        }
-        let _ = count;
+        let empty = list == 0;
+        // On the GBA an empty rlist still moves one register (PC) and writes
+        // the base back as if all 16 registers were transferred (0x40).
+        let list = if empty { 1 << 15 } else { list };
+        let count = if empty { 16 } else { list.count_ones() };
         let base = self.reg(rn);
-        let n = list.count_ones() * 4;
+        let n = count * 4;
         // Start address by addressing mode: IA = base, IB = base+4,
         // DA = base-4n+4, DB = base-4n.
         let start = match (p, u) {
@@ -926,21 +1009,22 @@ impl Arm7 {
         // Base for writeback: pre-up: base + 4*n; pre-down: base - 4*n;
         // post-up: base + 4*n; post-down: base - 4*n.
         let new_base = if u {
-            base.wrapping_add(list.count_ones() * 4)
+            base.wrapping_add(count * 4)
         } else {
-            base.wrapping_sub(list.count_ones() * 4)
+            base.wrapping_sub(count * 4)
         };
 
         // The loaded value of the base register is not used for the address
         // calculations on ARMv4 (store-unchanged). We read/write in order.
         let mut cur = start;
         // For user-bank transfers (S set), do the access in the user bank.
-        let user_bank = s && l && rn != 15 && list & (1 << 15) != 0 || (s && !l);
+        // LDM with S set and PC in the list is an exception return (CPSR =
+        // SPSR, normal bank). Otherwise S means "access the User bank":
+        // LDM^ loads User registers, STM^ stores them.
+        let user_bank = s && (if l { list & (1 << 15) == 0 } else { true });
         if user_bank {
             // Save visible, load user bank for the transfer.
-            let mode = self.mode();
-            self.save_bank(mode);
-            self.load_bank(MODE_USR);
+            self.enter_user_bank();
         }
         if l {
             // If the base is in the list and we're loading, its new value is
@@ -965,26 +1049,33 @@ impl Arm7 {
                 self.r[rn] = new_base;
             }
             if user_bank {
-                // Restore the mode's bank (banking back), keeping CPSR.
-                let mode_now = self.mode();
-                self.load_bank(mode_now);
+                self.leave_user_bank();
             }
         } else {
+            // ARMv4 STM with the base in the list: stores the OLD base when
+            // it is the first (lowest) entry, otherwise the NEW base.
+            let base_in_list = list & (1 << rn) != 0;
+            let first_in_list = base_in_list && (list & ((1 << rn) - 1)) == 0;
             for reg in 0..16 {
                 if list & (1 << reg) != 0 {
-                    let v = self.reg(reg);
+                    // STM stores PC+12 when the list contains R15.
+                    let v = if reg == 15 {
+                        self.r[15].wrapping_add(8)
+                    } else if reg == rn && base_in_list && !first_in_list {
+                        new_base
+                    } else {
+                        self.reg(reg)
+                    };
                     bus.write32(cur & !3, v);
                     cur = cur.wrapping_add(4);
                 }
             }
+            if user_bank {
+                self.leave_user_bank();
+            }
             if w {
                 self.r[rn] = new_base;
             }
-        }
-        if user_bank {
-            let cur_mode = self.mode();
-            self.save_bank(MODE_USR);
-            self.load_bank(cur_mode);
         }
     }
 
@@ -1361,6 +1452,10 @@ impl Arm7 {
             0xd => {
                 if instr & 0x0f00 == 0x0f00 {
                     // Format 17: SWI
+                    let comment = instr & 0xff;
+                    if bus.swi(comment) {
+                        return;
+                    }
                     let lr = self.r[15];
                     self.exception(0x8, MODE_SVC, lr);
                 } else {

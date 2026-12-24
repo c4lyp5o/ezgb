@@ -5,6 +5,7 @@
 use ezgb::cli::{Options, System};
 use ezgb::cartridge::Cartridge;
 use ezgb::frame::Frame;
+use ezgb::gba::{Gba, GbaCart};
 use ezgb::machine::Machine;
 use ezgb::romzip;
 #[cfg(feature = "window")]
@@ -34,13 +35,26 @@ fn run() -> Result<(), String> {
         None => return Err("no ROM given (--rom <PATH>)".to_string()),
     };
     let bytes = romzip::read(&rom)?;
-    // A GBA image is refused by name: the Game Boy Advance core is not here
-    // yet, and a 0x08000000 ARM branch word would otherwise fail as a "header
-    // checksum" error that says nothing useful.
-    if rom.extension().is_some_and(|e| e.eq_ignore_ascii_case("gba")) {
-        return Err("Game Boy Advance images are not supported yet (--rom takes a .gb or .gbc file)".into());
+    let ext = rom
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("gba") => run_gba(&opts, &rom, &bytes),
+        Some("gb") | Some("gbc") => run_gb(&opts, &rom, &bytes),
+        _ => {
+            // No extension: a 0x08000000 branch word is a GBA image.
+            if bytes.len() >= 4 && bytes[3] == 0xea {
+                run_gba(&opts, &rom, &bytes)
+            } else {
+                run_gb(&opts, &rom, &bytes)
+            }
+        }
     }
-    let mut cart = Cartridge::from_image(&bytes)?;
+}
+
+fn run_gb(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let mut cart = Cartridge::from_image(bytes)?;
     match opts.system {
         System::Dmg => cart.cgb = ezgb::cartridge::CgbSupport::DmgOnly,
         System::Cgb => cart.cgb = ezgb::cartridge::CgbSupport::CgbEnhanced,
@@ -132,6 +146,55 @@ fn run() -> Result<(), String> {
     }
     if !opts.quiet {
         eprintln!("ezgb: {} frame(s) emulated", machine.frames_run);
+    }
+    Ok(())
+}
+
+fn run_gba(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let cart = GbaCart::from_image(bytes);
+    if !opts.quiet {
+        eprintln!(
+            "ezgb: {} (GBA {}, {} bytes ROM, {} byte save)",
+            rom.display(),
+            cart.title,
+            cart.rom.len(),
+            cart.sram.len()
+        );
+    }
+    let mut gba = Gba::new(cart);
+    if let Some(path) = &opts.load_state {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        gba.load(&data)?;
+        if !opts.quiet {
+            eprintln!("ezgb: loaded state {}", path.display());
+        }
+    }
+    let frames = if opts.frames == 0 { 1 } else { opts.frames };
+    for _ in 0..frames {
+        gba.run_frame();
+    }
+    if let Some(path) = &opts.dump {
+        let frame = Frame::from_pixels(gba.frame_packed(), gba.frame_width(), gba.frames_run);
+        frame.write_png(path, opts.dump_scale)?;
+        if !opts.quiet {
+            eprintln!("ezgb: wrote {}", path.display());
+        }
+    }
+    if let Some(path) = &opts.save_state {
+        let state = gba.save();
+        std::fs::write(path, &state)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        if !opts.quiet {
+            eprintln!("ezgb: wrote state {} ({} bytes)", path.display(), state.len());
+        }
+    }
+    if let Some(path) = &opts.save_ram {
+        std::fs::write(path, &gba.bus.cart.sram)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    if !opts.quiet {
+        eprintln!("ezgb: {} frame(s) emulated", gba.frames_run);
     }
     Ok(())
 }

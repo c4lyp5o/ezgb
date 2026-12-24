@@ -10,6 +10,7 @@ pub mod cli;
 pub mod cpu;
 pub mod fb;
 pub mod frame;
+pub mod gba;
 pub mod machine;
 pub mod pace;
 pub mod ppu;

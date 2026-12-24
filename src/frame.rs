@@ -14,17 +14,25 @@ pub struct Frame {
     /// 0x00RRGGBB per pixel, row-major, `width` pixels per row.
     pub pixels: Vec<u32>,
     pub width: usize,
+    /// Rows; defaults to the Game Boy's 144, the GBA's 160 otherwise.
+    pub height: usize,
     pub number: u64,
 }
 
 impl Frame {
     pub fn new(number: u64) -> Self {
-        Self { pixels: vec![0; WIDTH * HEIGHT], width: WIDTH, number }
+        Self { pixels: vec![0; WIDTH * HEIGHT], width: WIDTH, height: HEIGHT, number }
     }
 
-    /// Build a frame from packed pixels of the given width.
+    /// Build a frame from packed pixels of the given width and height.
     pub fn from_pixels(pixels: Vec<u32>, width: usize, number: u64) -> Self {
-        Self { pixels, width, number }
+        let height = if width == 0 { 0 } else { pixels.len() / width };
+        Self { pixels, width, height, number }
+    }
+
+    /// A frame with an explicit height (the GBA's 240x160).
+    pub fn sized(pixels: Vec<u32>, width: usize, height: usize, number: u64) -> Self {
+        Self { pixels, width, height, number }
     }
 
     /// RGB8 bytes, row-major (what PNG wants).
@@ -43,9 +51,10 @@ impl Frame {
         let path = path.as_ref();
         let scale = scale.clamp(1, 8);
         let fw = self.width;
-        let (w, h) = (fw * scale, HEIGHT * scale);
+        let fh = self.height;
+        let (w, h) = (fw * scale, fh * scale);
         let mut rgb = Vec::with_capacity(w * h * 3);
-        for y in 0..HEIGHT {
+        for y in 0..fh {
             for _ in 0..scale {
                 for x in 0..fw {
                     let p = self.pixels[y * fw + x];
