@@ -119,21 +119,26 @@ pub fn panel(fb: &mut Framebuffer, x: i32, y: i32, w: usize, h: usize, transluce
     outline(fb, x, y, w, h, color::BORDER);
 }
 
-/// Draw a packed-pixel picture at (GX, GY), each pixel doubled (`2x`).
-pub fn picture(fb: &mut Framebuffer, pixels: &[u32], width: usize, height: usize) {
-    let gx = (fb.width().saturating_sub(width * 2)) / 2;
-    let gy = (fb.height().saturating_sub(height * 2)) / 2;
-    for y in 0..height {
-        for x in 0..width {
-            let p = pixels[y * width + x];
-            for sy in 0..2 {
-                for sx in 0..2 {
-                    let (px, py) = (gx + x * 2 + sx, gy + y * 2 + sy);
-                    if px < fb.width() && py < fb.height() {
-                        fb.set_pixel(px, py, p);
-                    }
-                }
-            }
+/// How many times [`picture`] enlarges a `w`x`h` picture on a surface, and
+/// where it puts the top left corner.
+pub fn picture_at(width: usize, height: usize, w: usize, h: usize) -> (usize, usize, usize) {
+    let scale = (width / w).min(height / h);
+    (scale, (width - w * scale) / 2, (height - h * scale) / 2)
+}
+
+/// Draw a packed-pixel picture in the middle, as large as whole pixels allow.
+pub fn picture(fb: &mut Framebuffer, pixels: &[Rgb], w: usize, h: usize) {
+    let width = fb.width();
+    let (scale, left, top) = picture_at(width, fb.height(), w, h);
+    for (row, lines) in pixels.chunks_exact(w).zip(fb.pixels_mut()[top * width..].chunks_exact_mut(width * scale)) {
+        // Widen the row once, then copy it down.
+        let (first, rest) = lines.split_at_mut(width);
+        let first = &mut first[left..left + w * scale];
+        for (out, &p) in first.chunks_exact_mut(scale).zip(row) {
+            out.fill(p);
+        }
+        for line in rest.chunks_exact_mut(width) {
+            line[left..left + w * scale].copy_from_slice(first);
         }
     }
 }
@@ -164,5 +169,17 @@ mod tests {
         fb.set_pixel(0, 0, 0xff_ff_ff);
         shade(&mut fb, 0, 0, 1, 1, 0x00_00_00, 255);
         assert_eq!(fb.pixel(0, 0), 0);
+    }
+
+    #[test]
+    fn picture_fills_the_middle_with_whole_pixels() {
+        let mut fb = Framebuffer::new(6, 5);
+        picture(&mut fb, &[1, 2, 3, 4], 2, 2);
+        let rows: Vec<&[u32]> = fb.as_u32_slice().chunks(6).collect();
+        assert_eq!((rows[0], rows[1]), (&[0, 1, 1, 2, 2, 0][..], rows[0]));
+        assert_eq!((rows[2], rows[3]), (&[0, 3, 3, 4, 4, 0][..], rows[2]));
+        assert_eq!(rows[4], [0; 6]);
+        assert_eq!(picture_at(512, 448, 160, 144), (3, 16, 8));
+        assert_eq!(picture_at(512, 448, 240, 160), (2, 16, 64));
     }
 }

@@ -375,6 +375,7 @@ impl Cpu {
 
     // ---- CB prefix -----------------------------------------------------
 
+    #[inline(always)]
     fn cb_op(&mut self, bus: &mut impl Bus, cb: u8) {
         let reg = cb & 7;
         let bit = (cb >> 3) & 7;
@@ -438,6 +439,11 @@ impl Cpu {
         }
     }
 
+    #[inline(never)]
+    fn cb_page(&mut self, bus: &mut impl Bus, cb: u8) {
+        each_opcode!(cb, cb => self.cb_op(bus, cb));
+    }
+
     // ---- One instruction -----------------------------------------------
 
     /// Execute one instruction. Each [`Bus`] call is one machine cycle
@@ -448,7 +454,7 @@ impl Cpu {
             return;
         }
         let op = self.fetch(bus);
-        self.execute(bus, op);
+        each_opcode!(op, op => self.execute(bus, op));
         // EI: one more instruction runs before interrupts go live.
         if self.ei_pending > 0 {
             self.ei_pending -= 1;
@@ -458,6 +464,9 @@ impl Cpu {
         }
     }
 
+    /// Called with a constant `op` only, so each opcode becomes code of its
+    /// own, without the lookups of registers and operations below.
+    #[inline(always)]
     fn execute(&mut self, bus: &mut impl Bus, op: u8) {
         match op {
             0x00 => {}
@@ -741,9 +750,13 @@ impl Cpu {
             }
             0xcb => {
                 let cb = self.fetch(bus);
-                self.cb_op(bus, cb);
+                self.cb_page(bus, cb);
             }
-            _ => unreachable!("illegal opcode {op:#04x}"),
+            _ => {
+                // An illegal opcode locks the CPU up for good.
+                self.ime = false;
+                self.pc = self.pc.wrapping_sub(1);
+            }
         }
     }
 }

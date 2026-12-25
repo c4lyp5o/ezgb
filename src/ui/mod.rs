@@ -1,8 +1,7 @@
-//! The user interface: a lightweight, self-drawn front end (launcher, ROM
-//! browser, pause menu, status bar) rendered into the same framebuffer the
-//! emulator presents. No toolkit: the widgets and the 5x7 font are ours, so
-//! the default build keeps zero GUI dependencies. Only `app` (the window
-//! loop) needs the `window` feature; the rest is plain, testable code.
+//! The user interface: a self-drawn launcher, ROM browser, pause menu and
+//! status bar. The widgets and the font are ours, so the default build has no
+//! GUI dependencies. Only `app` (the window loop) and `gamepad` need the
+//! `window` feature; the Android app shares the rest.
 
 pub mod audio;
 pub mod config;

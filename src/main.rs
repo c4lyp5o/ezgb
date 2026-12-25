@@ -1,15 +1,15 @@
-//! ezgb: Game Boy emulator CLI.
+//! ezgb: Game Boy, Game Boy Color and Game Boy Advance emulator CLI.
 
+use std::path::Path;
 
-
+use ezgb::cartridge::{Cartridge, CgbSupport};
+use ezgb::cheat::Cheats;
 use ezgb::cli::{Options, System};
-use ezgb::cartridge::Cartridge;
+use ezgb::console::{Console, unix_time};
 use ezgb::frame::Frame;
 use ezgb::gba::{Gba, GbaCart};
 use ezgb::machine::Machine;
 use ezgb::romzip;
-#[cfg(feature = "window")]
-use std::path::PathBuf;
 
 fn main() {
     let code = match run() {
@@ -31,7 +31,7 @@ fn run() -> Result<(), String> {
         #[cfg(all(windows, feature = "window"))]
         hide_own_console();
         #[cfg(feature = "window")]
-        return ezgb::ui::app::run(opts.rom.as_deref().map(PathBuf::from));
+        return ezgb::ui::app::run(opts.rom.as_deref());
         #[cfg(not(feature = "window"))]
         return Err("this build has no window support; rebuild with `--features window`".into());
     }
@@ -40,133 +40,100 @@ fn run() -> Result<(), String> {
         None => return Err("no ROM given (--rom <PATH>)".to_string()),
     };
     let bytes = romzip::read(&rom)?;
-    if romzip::is_gba(&rom, &bytes) {
-        run_gba(&opts, &rom, &bytes)
-    } else {
-        run_gb(&opts, &rom, &bytes)
-    }
-}
+    let mut game = if romzip::is_gba(&rom, &bytes) { load_gba(&opts, &rom, &bytes)? } else { load_gb(&opts, &rom, &bytes)? };
 
-fn run_gb(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let mut cart = Cartridge::from_image(bytes)?;
-    match opts.system {
-        System::Dmg => cart.cgb = ezgb::cartridge::CgbSupport::DmgOnly,
-        System::Cgb => cart.cgb = ezgb::cartridge::CgbSupport::CgbEnhanced,
-        System::Auto => {}
+    let mut cheats = Cheats::new(game.is_gba());
+    for code in &opts.cheats {
+        cheats.add(code, "").map_err(|e| format!("--cheat {code}: {e}"))?;
     }
-    if !opts.quiet {
-        eprintln!(
-            "ezgb: {} ({}, {} bytes SRAM{}, {} byte battery)",
-            rom.display(),
-            cart.title,
-            cart.sram.len(),
-            if cart.battery { ", battery-backed" } else { "" },
-            cart.sram.len()
-        );
-    }
+    game.set_cheats(&cheats.codes());
 
-    if let Some(path) = &opts.load_ram {
-        cart.load_battery(path).map_err(|e| format!("cannot load {}: {e}", path.display()))?;
-    }
-
-    let mut machine = Machine::new(cart);
-    machine.set_cheats(&opts.cheats.codes());
-    machine.reset();
-
-    if let Some(path) = &opts.load_state {
-        let data = std::fs::read(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        machine.load(&data)?;
+    let say = |text: String| {
         if !opts.quiet {
-            eprintln!("ezgb: loaded state {}", path.display());
+            eprintln!("ezgb: {text}");
         }
+    };
+    if let Some(path) = &opts.load_ram {
+        match std::fs::read(path) {
+            Ok(data) => game.load_battery(&data, unix_time()).map_err(|e| format!("{}: {e}", path.display()))?,
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+    if let Some(path) = &opts.load_state {
+        let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        game.load(&data)?;
+        say(format!("loaded state {}", path.display()));
     }
 
     if opts.window {
         let fps = opts.fps.unwrap_or(ezgb::pace::GB_FPS);
-        ezgb::present::run_window(&mut machine, opts.frames, opts.scale, fps, opts.filter)?;
-        return Ok(());
-    }
-
-    let frames = if opts.frames == 0 { 1 } else { opts.frames };
-    for _ in 0..frames {
-        machine.run_frame();
-        if opts.wav.is_none() {
-            machine.apu.drain_samples();
+        ezgb::present::run_window(&mut game, opts.frames, opts.scale, fps, opts.filter)?;
+    } else {
+        game.set_capture(opts.wav.is_some());
+        for _ in 0..opts.frames.max(1) {
+            game.run_frame();
         }
-    }
-
-    if let Some(path) = &opts.wav {
-        let samples = machine.apu.drain_samples();
-        write_wav(path, &samples)?;
-        if !opts.quiet {
-            eprintln!("ezgb: wrote {} ({} samples)", path.display(), samples.len() / 2);
+        if let Some(path) = &opts.wav {
+            let mut samples = Vec::new();
+            game.drain_into(&mut samples);
+            write_wav(path, &samples)?;
+            say(format!("wrote {} ({} samples)", path.display(), samples.len() / 2));
         }
     }
 
     if let Some(path) = &opts.dump {
-        let frame = Frame::from_pixels(
-            machine.frame_packed(),
-            machine.frame_width(),
-            machine.frames_run,
-        );
+        let frame = Frame::from_pixels(game.frame().to_vec(), game.size().0, game.frames_run());
         frame.write_filtered_png(path, opts.dump_scale, opts.filter)?;
-        if !opts.quiet {
-            eprintln!("ezgb: wrote {}", path.display());
-        }
+        say(format!("wrote {}", path.display()));
     }
-
     if let Some(path) = &opts.save_state {
-        let state = machine.save();
-        std::fs::write(path, &state)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        if !opts.quiet {
-            eprintln!("ezgb: wrote state {} ({} bytes)", path.display(), state.len());
-        }
+        write(path, &game.save(), "state ", &say)?;
     }
-
     if let Some(path) = &opts.save_ram {
-        let sram = &machine.cart.sram;
-        std::fs::write(path, sram)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        if !opts.quiet {
-            eprintln!("ezgb: wrote {} ({} bytes)", path.display(), sram.len());
-        }
+        write(path, &game.battery(unix_time()).unwrap_or_default(), "", &say)?;
     }
-
-    if !machine.serial_out.is_empty() {
+    if let Console::Gb(m) = &game
+        && !m.serial_out.is_empty()
+    {
         // What a game sent down the link port, as text.
-        let text = String::from_utf8_lossy(&machine.serial_out);
+        let text = String::from_utf8_lossy(&m.serial_out);
         if opts.quiet {
             print!("{text}");
         } else {
             eprintln!("ezgb: serial: {}", text.trim_end());
         }
     }
-    if !opts.quiet {
-        eprintln!("ezgb: {} frame(s) emulated", machine.frames_run);
-    }
+    say(format!("{} frame(s) emulated", game.frames_run()));
     Ok(())
 }
 
-fn run_gba(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    if !opts.cheats.codes().is_empty() {
-        return Err("cheat codes are Game Boy only so far".into());
+fn write(path: &Path, data: &[u8], what: &str, say: &impl Fn(String)) -> Result<(), String> {
+    std::fs::write(path, data).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    say(format!("wrote {what}{} ({} bytes)", path.display(), data.len()));
+    Ok(())
+}
+
+fn load_gb(opts: &Options, rom: &Path, bytes: &[u8]) -> Result<Console, String> {
+    let mut cart = Cartridge::from_image(bytes)?;
+    match opts.system {
+        System::Dmg => cart.cgb = CgbSupport::DmgOnly,
+        System::Cgb => cart.cgb = CgbSupport::CgbEnhanced,
+        System::Auto => {}
     }
-    let mut cart = GbaCart::from_image(bytes);
-    if let Some(path) = &opts.load_ram {
-        let data = std::fs::read(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        if data.len() != cart.sram.len() {
-            return Err(format!(
-                "{} is {} bytes; this game's save is {}",
-                path.display(),
-                data.len(),
-                cart.sram.len()
-            ));
-        }
-        cart.sram.copy_from_slice(&data);
+    if !opts.quiet {
+        eprintln!(
+            "ezgb: {} ({}, {} bytes SRAM{})",
+            rom.display(),
+            cart.title,
+            cart.sram.len(),
+            if cart.battery { ", battery-backed" } else { "" },
+        );
     }
+    Ok(Console::Gb(Box::new(Machine::new(cart))))
+}
+
+fn load_gba(opts: &Options, rom: &Path, bytes: &[u8]) -> Result<Console, String> {
+    let cart = GbaCart::from_image(bytes)?;
     if !opts.quiet {
         eprintln!(
             "ezgb: {} (GBA {}, {} bytes ROM, {} byte save)",
@@ -176,61 +143,17 @@ fn run_gba(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), St
             cart.sram.len()
         );
     }
-    let mut gba = Gba::new(cart);
-    if let Some(path) = &opts.load_state {
-        let data = std::fs::read(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        gba.load(&data)?;
-        if !opts.quiet {
-            eprintln!("ezgb: loaded state {}", path.display());
+    let bios = match &opts.bios {
+        Some(path) => {
+            let bios = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            if bios.len() != 0x4000 {
+                return Err(format!("{}: a BIOS image is 16384 bytes, this one {}", path.display(), bios.len()));
+            }
+            bios
         }
-    }
-    if opts.window {
-        let fps = opts.fps.unwrap_or(ezgb::pace::GB_FPS);
-        ezgb::present::run_window_gba(&mut gba, opts.frames, opts.scale, fps, opts.filter)?;
-        if let Some(path) = &opts.save_ram {
-            std::fs::write(path, &gba.bus.cart.sram)
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        }
-        return Ok(());
-    }
-    let frames = if opts.frames == 0 { 1 } else { opts.frames };
-    for _ in 0..frames {
-        gba.run_frame();
-        if opts.wav.is_none() {
-            gba.drain_samples();
-        }
-    }
-    if let Some(path) = &opts.wav {
-        let samples = gba.drain_samples();
-        write_wav(path, &samples)?;
-        if !opts.quiet {
-            eprintln!("ezgb: wrote {} ({} samples)", path.display(), samples.len() / 2);
-        }
-    }
-    if let Some(path) = &opts.dump {
-        let frame = Frame::from_pixels(gba.frame_packed(), gba.frame_width(), gba.frames_run);
-        frame.write_filtered_png(path, opts.dump_scale, opts.filter)?;
-        if !opts.quiet {
-            eprintln!("ezgb: wrote {}", path.display());
-        }
-    }
-    if let Some(path) = &opts.save_state {
-        let state = gba.save();
-        std::fs::write(path, &state)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        if !opts.quiet {
-            eprintln!("ezgb: wrote state {} ({} bytes)", path.display(), state.len());
-        }
-    }
-    if let Some(path) = &opts.save_ram {
-        std::fs::write(path, &gba.bus.cart.sram)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    }
-    if !opts.quiet {
-        eprintln!("ezgb: {} frame(s) emulated", gba.frames_run);
-    }
-    Ok(())
+        None => Vec::new(),
+    };
+    Ok(Console::Gba(Box::new(Gba::with_bios(cart, bios))))
 }
 
 /// Write stereo i16 samples as a 44.1 kHz PCM WAV.

@@ -10,22 +10,27 @@ USAGE:
 
 OPTIONS:
     --rom <PATH>        ROM image (.gb/.gbc/.gba, or a .zip holding one)
-    --frames <N>        Frames to emulate (default 60)
+    --frames <N>        Frames to emulate (default 60; 0 = until the window is
+                        closed)
     --dump <PATH>       Write the final frame as an RGB PNG
     --dump-scale <N>    Upscale the --dump picture 1-8 times (default 1)
     --filter <NAME>     Picture filter: nearest, scale2x, xbr, fsr, crt or ntsc
-    --wav <PATH>        Write captured APU audio as stereo 44.1 kHz WAV
+    --wav <PATH>        Write the sound as a stereo 44.1 kHz WAV
     --save-state <PATH> Write a snapshot of the whole machine at the end of the run
     --load-state <PATH> Resume from a snapshot instead of booting from reset
     --save-ram <PATH>   Save battery-backed cartridge RAM at exit
     --load-ram <PATH>   Load battery-backed cartridge RAM before reset
     --cheat <CODE>      Use a cheat code, 01FF16D0 (GameShark) or 0A1-B9F
-                        (Game Genie). Can be given again
+                        (Game Genie), or for a .gba game 82001234:0063
+                        (CodeBreaker) or 02001234:63 (an address). Can be
+                        given again
+    --bios <PATH>       Run a .gba game with this BIOS image (16 KiB) instead
+                        of the built-in replacement
     --system <SYS>      Force the console: dmg, cgb or auto (default: auto,
                         from the cartridge header)
     --ui                Open the launcher (requires a `--features window` build)
     --window            Open a window (requires a `--features window` build)
-    --scale <N>         Window integer scale (default 4)
+    --scale <N>         Window integer scale, 1-8 (default 4)
     --fps <N>           Frame-rate cap; 59.7275 is the Game Boy's real speed
                         and 0 is no cap (default: no cap headless, real speed
                         with --window)
@@ -53,7 +58,9 @@ pub struct Options {
     pub load_state: Option<PathBuf>,
     pub save_ram: Option<PathBuf>,
     pub load_ram: Option<PathBuf>,
-    pub cheats: crate::cheat::Cheats,
+    /// Read once it is known which console the game is for.
+    pub cheats: Vec<String>,
+    pub bios: Option<PathBuf>,
     pub system: System,
     pub ui: bool,
     pub window: bool,
@@ -75,7 +82,8 @@ impl Options {
             load_state: None,
             save_ram: None,
             load_ram: None,
-            cheats: crate::cheat::Cheats::default(),
+            cheats: Vec::new(),
+            bios: None,
             system: System::Auto,
             ui: false,
             window: false,
@@ -109,10 +117,8 @@ impl Options {
                 "--load-state" => o.load_state = Some(PathBuf::from(next(&mut it, "--load-state")?)),
                 "--save-ram" => o.save_ram = Some(PathBuf::from(next(&mut it, "--save-ram")?)),
                 "--load-ram" => o.load_ram = Some(PathBuf::from(next(&mut it, "--load-ram")?)),
-                "--cheat" => {
-                    let code = next(&mut it, "--cheat")?;
-                    o.cheats.add(&code, "").map_err(|e| format!("--cheat {code}: {e}"))?;
-                }
+                "--cheat" => o.cheats.push(next(&mut it, "--cheat")?),
+                "--bios" => o.bios = Some(PathBuf::from(next(&mut it, "--bios")?)),
                 "--system" => {
                     o.system = match next(&mut it, "--system")?.as_str() {
                         "auto" => System::Auto,
@@ -126,7 +132,10 @@ impl Options {
                 "--scale" => {
                     o.scale = next(&mut it, "--scale")?
                         .parse()
-                        .map_err(|_| "--scale needs a number".to_string())?
+                        .map_err(|_| "--scale needs a number".to_string())?;
+                    if !(1..=8).contains(&o.scale) {
+                        return Err("--scale must be between 1 and 8".into());
+                    }
                 }
                 "--fps" => {
                     o.fps = Some(
@@ -153,4 +162,31 @@ impl Options {
 
 fn next(it: &mut std::iter::Peekable<impl Iterator<Item = String>>, flag: &str) -> Result<String, String> {
     it.next().ok_or_else(|| format!("{flag} needs a value"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::Filter;
+
+    fn parse(line: &str) -> Result<Options, String> {
+        Options::parse(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn filters_and_files_are_options() {
+        let o = parse("--rom a.gb --filter xbr --load-ram in.sav --save-ram out.sav --bios b.bin").unwrap();
+        assert_eq!(o.filter, Filter::Xbr);
+        assert_eq!((o.load_ram, o.save_ram), (Some("in.sav".into()), Some("out.sav".into())));
+        assert_eq!(o.bios, Some("b.bin".into()));
+        assert_eq!(parse("--cheat 01FF16D0 --cheat 0A1-B9F").unwrap().cheats, ["01FF16D0", "0A1-B9F"]);
+        assert!(parse("--filter hq9x").unwrap_err().contains("unknown filter"));
+        assert!(parse("--system snes").is_err() && parse("--rom").is_err());
+    }
+
+    #[test]
+    fn window_scales_are_limited() {
+        assert!(parse("--scale 8").is_ok());
+        assert!(parse("--scale 0").is_err() && parse("--scale 9").is_err());
+    }
 }

@@ -1,1014 +1,781 @@
-//! The Game Boy sound chip: two pulse channels (one with sweep), a 4-bit
-//! wave channel and a noise channel, a 512 Hz frame sequencer, and mixing at
-//! 44.1 kHz.
+//! The Game Boy sound chip: two pulse channels (one with sweep), a 4-bit wave
+//! channel and a noise channel under a 512 Hz sequencer. The Game Boy Advance
+//! has the same four channels, with a second bank of wave RAM.
 //!
-//! The machine calls [`Apu::clock`] with T-cycles. Timers are kept in Q16
-//! T-cycles and samples are emitted at exactly 44,100 Hz through a Q16
-//! accumulator, so audio never drifts against the video clock.
+//! The machine lets time pass with [`Apu::run`], in T-cycles, whenever it needs
+//! the chip up to date: before a register access and at the end of a frame.
+//! Each channel works out its own steps over that time and gives level changes
+//! to a [`Blip`], which makes the 44.1 kHz stereo.
 
+use crate::blip::Blip;
 use crate::state::{Reader, Writer};
 
-pub const SAMPLE_RATE: u32 = 44_100;
-const CLOCK_HZ: u64 = 4_194_304;
-/// T-cycles per sample in Q16.
-const SAMPLE_PERIOD_Q16: u64 = (CLOCK_HZ << 16) / SAMPLE_RATE as u64;
-/// Frame sequencer step: 512 Hz = 4,194,304 / 512 = 8,192 T-cycles, in Q16.
-const FS_PERIOD_Q16: u64 = 8_192 << 16;
+pub use crate::blip::SAMPLE_RATE;
+pub const CLOCK_HZ: u32 = 4_194_304;
+/// T-cycles between two sequencer steps (512 Hz).
+const SEQUENCER: u32 = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    Dmg,
+    Cgb,
+    /// The Game Boy Advance's copy: two wave banks, a 75% wave volume.
+    Agb,
+}
+
+/// The volume envelope of the pulse and noise channels.
+#[derive(Clone, Copy, Debug, Default)]
+struct Envelope {
+    vol: u8,
+    period: u8,
+    timer: u8,
+    up: bool,
+}
+
+impl Envelope {
+    fn trigger(&mut self, nrx2: u8) {
+        self.vol = nrx2 >> 4;
+        self.period = nrx2 & 7;
+        self.up = nrx2 & 8 != 0;
+        self.timer = if self.period == 0 { 8 } else { self.period };
+    }
+
+    fn clock(&mut self) {
+        if self.period == 0 {
+            return;
+        }
+        self.timer = self.timer.saturating_sub(1);
+        if self.timer == 0 {
+            self.timer = self.period;
+            if self.up && self.vol < 15 {
+                self.vol += 1;
+            } else if !self.up && self.vol > 0 {
+                self.vol -= 1;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Pulse {
-    enabled: bool,
-    dac: bool,
-    length: u16,
     freq: u16,
-    timer: u64,
-    duty_pos: u8,
+    /// T-cycles to the next duty step.
+    timer: u32,
     duty: u8,
-    /// Volume envelope.
-    vol: u8,
-    env_period: u8,
-    env_timer: u8,
-    env_up: bool,
-    /// Sweep (channel 1 only).
-    sweep_period: u8,
-    sweep_timer: u8,
-    sweep_shift: u8,
-    sweep_down: bool,
-    sweep_shadow: u16,
-    sweep_enabled: bool,
-    /// Set once a sweep calculation has used subtract mode since the last
-    /// trigger: clearing sweep_down afterwards disables the channel.
-    sweep_neg_used: bool,
-    /// High-pass "zombie" is not modelled.
-    length_on: bool,
+    pos: u8,
+    env: Envelope,
+}
+
+const DUTY: [u8; 4] = [0b0000_0001, 0b1000_0001, 0b1000_0111, 0b0111_1110];
+
+impl Pulse {
+    fn period(&self) -> u32 {
+        (2048 - u32::from(self.freq)) * 4
+    }
+    fn level(&self) -> i32 {
+        i32::from(DUTY[self.duty as usize] >> (7 - self.pos) & 1) * i32::from(self.env.vol)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Sweep {
+    period: u8,
+    timer: u8,
+    shift: u8,
+    down: bool,
+    shadow: u16,
+    enabled: bool,
+    /// A calculation went down since the last trigger: turning the direction
+    /// round now stops the channel.
+    went_down: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Wave {
-    enabled: bool,
-    dac: bool,
-    length: u16,
     freq: u16,
-    timer: u64,
+    timer: u32,
     pos: u8,
-    vol_code: u8,
-    length_on: bool,
-    ram: [u8; 16],
-    /// True while a sample is being fetched (the ROMs check that writes to
-    /// the wave RAM while playing are lost / hit the current byte).
-    playing: bool,
+    /// Two banks of 32 samples; only the Game Boy Advance has the second.
+    ram: [u8; 32],
+    /// T-cycles since the last sample was fetched (it saturates).
+    since: u32,
+}
+
+impl Wave {
+    fn period(&self) -> u32 {
+        (2048 - u32::from(self.freq)) * 2
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Noise {
-    enabled: bool,
-    dac: bool,
-    length: u16,
-    timer: u64,
-    shift: u8,
-    div: u8,
-    width: bool,
+    timer: u32,
     lfsr: u16,
-    vol: u8,
-    env_period: u8,
-    env_timer: u8,
-    env_up: bool,
-    length_on: bool,
+    env: Envelope,
 }
 
 pub struct Apu {
-    /// True in CGB mode: the wave channel's RAM reads behave differently
-    /// while the channel is active.
-    cgb: bool,
-    // Registers, with write-only bits that read back 1.
-    nr10: u8,
-    nr11: u8,
-    nr12: u8,
-    nr13: u8,
-    nr14: u8,
-    nr21: u8,
-    nr22: u8,
-    nr23: u8,
-    nr24: u8,
-    nr30: u8,
-    nr31: u8,
-    nr32: u8,
-    nr33: u8,
-    nr34: u8,
-    nr41: u8,
-    nr42: u8,
-    nr43: u8,
-    nr44: u8,
-    nr50: u8,
-    nr51: u8,
-    nr52: u8,
-    wave: [u8; 16],
-    wave_pos: u8,
+    model: Model,
+    /// NR10 ($FF10) to NR52 ($FF26) as written.
+    regs: [u8; 0x17],
+    /// Which channels play, whether their length counter runs, and how much
+    /// of it is left.
+    on: [bool; 4],
+    length_on: [bool; 4],
+    length: [u16; 4],
     ch1: Pulse,
+    sweep: Sweep,
     ch2: Pulse,
     ch3: Wave,
     ch4: Noise,
-    fs_step: u8,
-    fs_timer: u64,
-    samp_acc: u64,
-    /// Samples produced since the last drain.
-    pub samples: Vec<i16>,
-    /// Capture samples into `samples` (off when nobody asked for audio).
+    /// The next sequencer step, and T-cycles until it.
+    step: u8,
+    step_in: u32,
+    /// Make sound (off when nobody listens). The channels run either way.
     pub capture: bool,
-    /// DC-avoiding output filter state.
-    hp: f32,
+    out: Blip,
+    /// The level the mixer last gave to `out`: the channels', and what the
+    /// Game Boy Advance adds.
+    level: [i32; 2],
+    extra: [i32; 2],
+    /// Right shift of the channels' level (the Game Boy Advance's 25-100%).
+    quieter: u32,
 }
 
-impl Default for Apu {
-    fn default() -> Self {
-        Self::with_mode(false)
-    }
-}
+/// Bits that read as 1, from $FF10.
+const READ_MASK: [u8; 0x17] = [
+    0x80, 0x3f, 0x00, 0xff, 0xbf, 0xff, 0x3f, 0x00, 0xff, 0xbf, 0x7f, 0xff, 0x9f, 0xff, 0xbf, 0xff,
+    0xff, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x70,
+];
+const NR10: usize = 0x00;
+const NR11: usize = 0x01;
+const NR12: usize = 0x02;
+const NR14: usize = 0x04;
+const NR21: usize = 0x06;
+const NR22: usize = 0x07;
+const NR24: usize = 0x09;
+const NR30: usize = 0x0a;
+const NR31: usize = 0x0b;
+const NR32: usize = 0x0c;
+const NR34: usize = 0x0e;
+const NR41: usize = 0x10;
+const NR42: usize = 0x11;
+const NR43: usize = 0x12;
+const NR44: usize = 0x13;
+const NR50: usize = 0x14;
+const NR51: usize = 0x15;
+const NR52: usize = 0x16;
 
 impl Apu {
-    pub fn new() -> Self {
-        Self::with_mode(false)
-    }
-
-    pub fn with_mode(cgb: bool) -> Self {
-        Self {
-            cgb,
-            nr10: 0x80,
-            nr11: 0x3f,
-            nr12: 0,
-            nr13: 0xff,
-            nr14: 0xbf,
-            nr21: 0x3f,
-            nr22: 0,
-            nr23: 0xff,
-            nr24: 0xbf,
-            nr30: 0x7f,
-            nr31: 0xff,
-            nr32: 0,
-            nr33: 0xff,
-            nr34: 0xbf,
-            nr41: 0xff,
-            nr42: 0,
-            nr43: 0,
-            nr44: 0xbf,
-            nr50: 0x77,
-            nr51: 0xf3,
-            nr52: 0xf1,
-            wave: [0; 16],
-            wave_pos: 0,
+    pub fn new(model: Model) -> Self {
+        let mut a = Self {
+            model,
+            regs: [0; 0x17],
+            on: [false; 4],
+            length_on: [false; 4],
+            length: [0; 4],
             ch1: Pulse::default(),
+            sweep: Sweep::default(),
             ch2: Pulse::default(),
             ch3: Wave::default(),
             ch4: Noise::default(),
-            fs_step: 0,
-            fs_timer: FS_PERIOD_Q16,
-            samp_acc: SAMPLE_PERIOD_Q16,
-            samples: Vec::new(),
+            step: 0,
+            step_in: SEQUENCER,
             capture: true,
-            hp: 0.0,
+            out: Blip::new(CLOCK_HZ),
+            level: [0; 2],
+            extra: [0; 2],
+            quieter: 0,
+        };
+        if model != Model::Agb {
+            // What the boot ROM leaves behind.
+            a.regs = [
+                0x80, 0xbf, 0xf3, 0xff, 0xbf, 0xff, 0x3f, 0x00, 0xff, 0xbf, 0x7f, 0xff, 0x9f, 0xff,
+                0xbf, 0xff, 0xff, 0x00, 0x00, 0xbf, 0x77, 0xf3, 0x80,
+            ];
+            a.on[0] = true;
+            a.ch1.duty = 2;
+            a.ch1.timer = a.ch1.period();
         }
+        a
     }
 
     pub fn reset(&mut self) {
         let capture = self.capture;
-        *self = Self::with_mode(self.cgb);
+        *self = Self::new(self.model);
         self.capture = capture;
     }
 
-    /// Power the chip down (NR52 bit 7 cleared): registers and channels are
-    /// cleared to zero, wave RAM and the frame sequencer keep running.
-    fn power_off(&mut self) {
-        let samples = std::mem::take(&mut self.samples);
-        let wave = self.wave;
-        let fs_step = self.fs_step;
-        let fs_timer = self.fs_timer;
-        let samp_acc = self.samp_acc;
-        let hp = self.hp;
-        // DMG keeps channel lengths across power-off; CGB clears them. The
-        // power_off caller has just reset everything above with the re-init,
-        // so restore the surviving lengths.
-        let ch1_len = self.ch1.length;
-        let ch2_len = self.ch2.length;
-        let ch3_len = self.ch3.length;
-        let ch4_len = self.ch4.length;
-        *self = Self::with_mode(self.cgb);
-        if !self.cgb {
-            self.ch1.length = ch1_len;
-            self.ch2.length = ch2_len;
-            self.ch3.length = ch3_len;
-            self.ch4.length = ch4_len;
-        }
-        self.samples = samples;
-        self.wave = wave;
-        self.fs_step = fs_step;
-        self.fs_timer = fs_timer;
-        self.samp_acc = samp_acc;
-        self.hp = hp;
-        self.ch3.ram = wave;
-        self.nr10 = 0;
-        self.nr11 = 0;
-        self.nr12 = 0;
-        self.nr13 = 0;
-        self.nr14 = 0;
-        self.nr21 = 0;
-        self.nr22 = 0;
-        self.nr23 = 0;
-        self.nr24 = 0;
-        self.nr30 = 0;
-        self.nr31 = 0;
-        self.nr32 = 0;
-        self.nr33 = 0;
-        self.nr34 = 0;
-        self.nr41 = 0;
-        self.nr42 = 0;
-        self.nr43 = 0;
-        self.nr44 = 0;
-        self.nr50 = 0;
-        self.nr51 = 0;
-        self.nr52 = 0;
-    }
-
     pub fn power_on(&self) -> bool {
-        self.nr52 & 0x80 != 0
+        self.regs[NR52] & 0x80 != 0
     }
 
+    // ---- registers -------------------------------------------------------
+
+    /// Read $FF10-$FF3F.
     pub fn read(&self, addr: u16) -> u8 {
         let a = (addr & 0xff) as usize;
         match a {
-            0x10 => self.nr10 | 0x80,
-            0x11 => self.nr11 | 0x3f,
-            0x12 => self.nr12,
-            0x13 => 0xff,
-            0x14 => self.nr14 | 0xbf,
-            0x16 => self.nr21 | 0x3f,
-            0x17 => self.nr22,
-            0x18 => 0xff,
-            0x19 => self.nr24 | 0xbf,
-            0x1a => self.nr30 | 0x7f,
-            0x1b => 0xff,
-            0x1c => self.nr32 | 0x9f,
-            0x1d => 0xff,
-            0x1e => self.nr34 | 0xbf,
-            0x20 => 0xff,
-            0x21 => self.nr42,
-            0x22 => self.nr43,
-            0x23 => self.nr44 | 0xbf,
-            0x24 => self.nr50,
-            0x25 => self.nr51,
-            0x26 => (self.nr52 & 0x80) | 0x70
-                | (self.ch1.enabled as u8)
-                | ((self.ch2.enabled as u8) << 1)
-                | ((self.ch3.enabled as u8) << 2)
-                | ((self.ch4.enabled as u8) << 3),
-            0x30..=0x3f => {
-                let i = (a - 0x30) & 0xf;
-                if self.ch3.enabled && self.ch3.dac {
-                    // While the wave channel plays, every wave RAM address is
-                    // the byte the channel is reading. On the DMG the access
-                    // only works within a couple of clocks of a fetch; at any
-                    // other time reads return $FF.
-                    if self.cgb || self.wave_fetch_soon() {
-                        self.wave[(self.ch3.pos >> 1) as usize & 0xf]
-                    } else {
-                        0xff
-                    }
-                } else {
-                    self.wave[i]
-                }
+            0x26 => {
+                let on = (0..4).fold(0, |v, i| v | u8::from(self.on[i]) << i);
+                self.regs[NR52] & 0x80 | 0x70 | on
             }
+            0x10..=0x25 => self.regs[a - 0x10] | READ_MASK[a - 0x10],
+            0x30..=0x3f => match self.wave_byte(a) {
+                Some(i) => self.ch3.ram[i],
+                None => 0xff,
+            },
             _ => 0xff,
         }
     }
 
+    /// [`Self::read`] as the Game Boy Advance has it: what cannot be read is 0.
+    pub fn read_plain(&self, addr: u16) -> u8 {
+        let a = (addr & 0xff) as usize;
+        match a {
+            0x26 => self.read(addr) & 0x8f,
+            0x10..=0x25 => self.regs[a - 0x10] & !READ_MASK[a - 0x10],
+            _ => self.read(addr),
+        }
+    }
+
+    /// The byte of wave RAM the CPU reaches at `a`. While the channel plays
+    /// that is the byte being played, and on a Game Boy only in the moment it
+    /// is fetched. The Game Boy Advance gives the bank that is not selected.
+    fn wave_byte(&self, a: usize) -> Option<usize> {
+        let i = a & 0xf;
+        match self.model {
+            Model::Agb => Some(i + if self.regs[NR30] & 0x40 != 0 { 0 } else { 16 }),
+            _ if !self.on[2] => Some(i),
+            Model::Dmg if self.ch3.since >= 2 => None,
+            _ => Some(self.ch3.pos as usize / 2),
+        }
+    }
+
+    /// Write $FF10-$FF3F.
     pub fn write(&mut self, addr: u16, value: u8) {
         let a = (addr & 0xff) as usize;
-        if !self.power_on() && a != 0x26 {
-            // While powered off, writes to the channel registers are ignored,
-            // except NR41 (length load), which stays writable on DMG only, and
-            // wave RAM which is always writable.
-            if a < 0x30 && !(a == 0x20 && !self.cgb) {
-                return;
+        if (0x30..=0x3f).contains(&a) {
+            if let Some(i) = self.wave_byte(a) {
+                self.ch3.ram[i] = value;
             }
+            self.mix();
+            return;
         }
-        match a {
-            0x10 => {
-                self.nr10 = value;
-                let pace = (value >> 4) & 7;
-                let down = value & 0x08 != 0;
-                // Clearing the direction bit after a subtract calculation
-                // since the last trigger disables the channel at once.
-                if self.ch1.sweep_neg_used && self.ch1.sweep_down && !down {
-                    self.ch1.enabled = false;
+        if !(0x10..=0x26).contains(&a) {
+            return;
+        }
+        let r = a - 0x10;
+        if r == NR52 {
+            let (was, now) = (self.power_on(), value & 0x80 != 0);
+            if was && !now {
+                self.power_off();
+            } else if !was && now {
+                self.step = 0;
+            }
+            self.regs[NR52] = value & 0x80;
+            self.mix();
+            return;
+        }
+        if !self.power_on() {
+            // Only a monochrome Game Boy's length counters still listen.
+            if self.model == Model::Dmg {
+                self.load_length(r, value);
+            }
+            return;
+        }
+        self.regs[r] = value;
+        self.load_length(r, value);
+        match r {
+            NR10 => {
+                let down = value & 8 != 0;
+                if self.sweep.went_down && !down {
+                    self.on[0] = false;
                 }
-                self.ch1.sweep_period = pace;
-                self.ch1.sweep_down = down;
-                self.ch1.sweep_shift = value & 7;
-                if pace == 0 {
-                    self.ch1.sweep_enabled = false;
-                }
+                self.sweep.period = value >> 4 & 7;
+                self.sweep.down = down;
+                self.sweep.shift = value & 7;
             }
-            0x11 => {
-                self.nr11 = value;
-                self.ch1.duty = value >> 6;
-                self.ch1.length = 64 - (value & 0x3f) as u16;
+            NR11 => self.ch1.duty = value >> 6,
+            NR21 => self.ch2.duty = value >> 6,
+            // Volume and envelope 0: the channel's converter is off.
+            NR12 => self.on[0] &= value & 0xf8 != 0,
+            NR22 => self.on[1] &= value & 0xf8 != 0,
+            NR42 => self.on[3] &= value & 0xf8 != 0,
+            NR30 => self.on[2] &= value & 0x80 != 0,
+            0x03 => self.ch1.freq = self.ch1.freq & 0x700 | u16::from(value),
+            0x08 => self.ch2.freq = self.ch2.freq & 0x700 | u16::from(value),
+            0x0d => self.ch3.freq = self.ch3.freq & 0x700 | u16::from(value),
+            NR14 => {
+                self.ch1.freq = self.ch1.freq & 0xff | u16::from(value & 7) << 8;
+                self.start(0, value);
             }
-            0x12 => {
-                self.nr12 = value;
-                self.ch1.dac = value & 0xf8 != 0;
-                if !self.ch1.dac {
-                    self.ch1.enabled = false;
-                }
+            NR24 => {
+                self.ch2.freq = self.ch2.freq & 0xff | u16::from(value & 7) << 8;
+                self.start(1, value);
             }
-            0x13 => self.nr13 = value,
-            0x14 => {
-                self.nr14 = value;
-                self.ch1.freq = ((value as u16 & 7) << 8) | self.nr13 as u16;
-                let was_on = self.ch1.length_on;
-                self.ch1.length_on = value & 0x40 != 0;
-                let trigger = value & 0x80 != 0;
-                self.extra_length_clock(0, was_on, self.ch1.length_on, trigger);
-                if value & 0x80 != 0 {
-                    self.trigger_pulse1();
-                }
+            NR34 => {
+                self.ch3.freq = self.ch3.freq & 0xff | u16::from(value & 7) << 8;
+                self.start(2, value);
             }
-            0x16 => {
-                self.nr21 = value;
-                self.ch2.duty = value >> 6;
-                self.ch2.length = 64 - (value & 0x3f) as u16;
-            }
-            0x17 => {
-                self.nr22 = value;
-                self.ch2.dac = value & 0xf8 != 0;
-                if !self.ch2.dac {
-                    self.ch2.enabled = false;
-                }
-            }
-            0x18 => self.nr23 = value,
-            0x19 => {
-                self.nr24 = value;
-                self.ch2.freq = ((value as u16 & 7) << 8) | self.nr23 as u16;
-                let was_on = self.ch2.length_on;
-                self.ch2.length_on = value & 0x40 != 0;
-                let trigger = value & 0x80 != 0;
-                self.extra_length_clock(1, was_on, self.ch2.length_on, trigger);
-                if value & 0x80 != 0 {
-                    self.trigger_pulse2();
-                }
-            }
-            0x1a => {
-                self.nr30 = value;
-                self.ch3.dac = value & 0x80 != 0;
-                if !self.ch3.dac {
-                    self.ch3.enabled = false;
-                }
-            }
-            0x1b => {
-                // NR31: length load (write-only, reads 0xFF).
-                self.nr31 = value;
-                self.ch3.length = 256 - value as u16;
-            }
-            0x1c => {
-                // NR32: output level.
-                self.nr32 = value;
-                self.ch3.vol_code = (value >> 5) & 3;
-            }
-            0x1d => {
-                // NR33 low frequency byte: the reload period follows at once,
-                // but the countdown in flight is not reloaded.
-                self.nr33 = value;
-                self.ch3.freq = (self.ch3.freq & 0x700) | value as u16;
-            }
-            0x1e => {
-                self.nr34 = value;
-                self.ch3.freq = ((value as u16 & 7) << 8) | self.nr33 as u16;
-                let was_on = self.ch3.length_on;
-                self.ch3.length_on = value & 0x40 != 0;
-                let trigger = value & 0x80 != 0;
-                self.extra_length_clock(2, was_on, self.ch3.length_on, trigger);
-                if value & 0x80 != 0 {
-                    self.trigger_wave();
-                }
-            }
-            0x20 => {
-                self.nr41 = value;
-                self.ch4.length = 64 - (value & 0x3f) as u16;
-            }
-            0x21 => {
-                self.nr42 = value;
-                self.ch4.dac = value & 0xf8 != 0;
-                if !self.ch4.dac {
-                    self.ch4.enabled = false;
-                }
-            }
-            0x22 => {
-                self.nr43 = value;
-                self.ch4.shift = value >> 4;
-                self.ch4.width = value & 0x08 != 0;
-                self.ch4.div = value & 7;
-            }
-            0x23 => {
-                self.nr44 = value;
-                let was_on = self.ch4.length_on;
-                self.ch4.length_on = value & 0x40 != 0;
-                let trigger = value & 0x80 != 0;
-                self.extra_length_clock(3, was_on, self.ch4.length_on, trigger);
-                if value & 0x80 != 0 {
-                    self.trigger_noise();
-                }
-            }
-            0x24 => self.nr50 = value,
-            0x25 => self.nr51 = value,
-            0x26 => {
-                let was_on = self.power_on();
-                if was_on && value & 0x80 == 0 {
-                    self.power_off();
-                } else {
-                    self.nr52 = value & 0x80;
-                }
-            }
-            0x30..=0x3f => {
-                let i = (a - 0x30) & 0xf;
-                if self.ch3.enabled && self.ch3.dac {
-                    // While playing, writes hit the byte being read (DMG only
-                    // within a couple of clocks of the fetch).
-                    if self.cgb || self.wave_fetch_soon() {
-                        let cur = (self.ch3.pos >> 1) as usize & 0xf;
-                        self.wave[cur] = value;
-                        self.ch3.ram[cur] = value;
-                    }
-                } else {
-                    self.wave[i] = value;
-                    self.ch3.ram[i] = value;
-                }
-            }
+            NR44 => self.start(3, value),
+            _ => {}
+        }
+        self.mix();
+    }
+
+    /// The length half of NRx1.
+    fn load_length(&mut self, r: usize, value: u8) {
+        match r {
+            NR11 => self.length[0] = 64 - u16::from(value & 0x3f),
+            NR21 => self.length[1] = 64 - u16::from(value & 0x3f),
+            NR31 => self.length[2] = 256 - u16::from(value),
+            NR41 => self.length[3] = 64 - u16::from(value & 0x3f),
             _ => {}
         }
     }
 
-    /// Extra length clocking (Pan Docs, "Obscure Behavior"): writing NRx4
-    /// with the length-enable bit going 0→1 clocks the length timer once
-    /// when the DIV-APU's next step is not a length step (fs_step odd). If
-    /// that makes the length zero and the write did not also trigger, the
-    /// channel is disabled.
-    fn extra_length_clock(&mut self, chan: u8, was_on: bool, now_on: bool, trigger: bool) {
-        if was_on || !now_on {
+    /// NRx4: the length switch (bit 6) and the trigger (bit 7).
+    fn start(&mut self, ch: usize, value: u8) {
+        let (was, now, trigger) = (self.length_on[ch], value & 0x40 != 0, value & 0x80 != 0);
+        self.length_on[ch] = now;
+        // Switched on in the half where the next step leaves lengths alone,
+        // the counter takes that clock at once.
+        let half = self.step & 1 != 0;
+        if !was && now && half && self.length[ch] > 0 {
+            self.length[ch] -= 1;
+            if self.length[ch] == 0 && !trigger {
+                self.on[ch] = false;
+            }
+        }
+        if !trigger {
             return;
         }
-        if self.fs_step & 1 == 0 {
-            return;
+        if self.length[ch] == 0 {
+            let full = if ch == 2 { 256 } else { 64 };
+            self.length[ch] = full - u16::from(now && half);
         }
-        if !self.length_is_nonzero(chan) {
-            return;
-        }
-        let now_zero = self.dec_length(chan);
-        if now_zero && !trigger {
-            self.set_enabled(chan, false);
-        }
-    }
-
-    fn length_is_nonzero(&self, chan: u8) -> bool {
-        match chan {
-            0 => self.ch1.length != 0,
-            1 => self.ch2.length != 0,
-            2 => self.ch3.length != 0,
-            _ => self.ch4.length != 0,
-        }
-    }
-
-    /// Decrement a channel's length; true when it reached zero.
-    fn dec_length(&mut self, chan: u8) -> bool {
-        let len = match chan {
-            0 => &mut self.ch1.length,
-            1 => &mut self.ch2.length,
-            2 => &mut self.ch3.length,
-            _ => &mut self.ch4.length,
-        };
-        if *len > 0 {
-            *len -= 1;
-        }
-        *len == 0
-    }
-
-    fn set_enabled(&mut self, chan: u8, on: bool) {
-        match chan {
-            0 => self.ch1.enabled = on,
-            1 => self.ch2.enabled = on,
-            2 => self.ch3.enabled = on,
-            _ => self.ch4.enabled = on,
-        }
-    }
-
-    /// A trigger on a channel whose length is zero reloads it to the maximum
-    /// (64, or 256 for wave). When the DIV-APU's next step does not clock
-    /// length and length is enabled, the hardware loads max-1 instead.
-    fn trigger_length(&mut self, chan: u8, max: u16) {
-        let len = match chan {
-            0 => &mut self.ch1.length,
-            1 => &mut self.ch2.length,
-            2 => &mut self.ch3.length,
-            _ => &mut self.ch4.length,
-        };
-        let on = match chan {
-            0 => self.ch1.length_on,
-            1 => self.ch2.length_on,
-            2 => self.ch3.length_on,
-            _ => self.ch4.length_on,
-        };
-        if *len == 0 {
-            *len = if on && self.fs_step & 1 != 0 { max - 1 } else { max };
-        }
-    }
-
-    fn trigger_pulse1(&mut self) {
-        self.trigger_length(0, 64);
-        let c = &mut self.ch1;
-        c.enabled = c.dac;
-        c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 4) << 16;
-        c.duty_pos = 0;
-        c.vol = self.nr12 >> 4;
-        c.env_period = self.nr12 & 7;
-        c.env_up = self.nr12 & 0x08 != 0;
-        c.env_timer = if c.env_period == 0 { 8 } else { c.env_period };
-        c.sweep_shadow = c.freq;
-        c.sweep_timer = if c.sweep_period == 0 { 8 } else { c.sweep_period };
-        c.sweep_enabled = c.sweep_period != 0 || c.sweep_shift != 0;
-        c.sweep_neg_used = false;
-        if c.sweep_shift != 0 {
-            let next = self.sweep_calc();
-            if next <= 2047 {
-                self.ch1.sweep_shadow = next;
-                self.ch1.freq = next;
+        match ch {
+            0 => {
+                self.on[0] = self.regs[NR12] & 0xf8 != 0;
+                self.ch1.timer = self.ch1.period();
+                self.ch1.env.trigger(self.regs[NR12]);
+                let s = &mut self.sweep;
+                s.shadow = self.ch1.freq;
+                s.timer = if s.period == 0 { 8 } else { s.period };
+                s.enabled = s.period != 0 || s.shift != 0;
+                s.went_down = false;
+                if s.shift != 0 {
+                    self.sweep_next();
+                }
+            }
+            1 => {
+                self.on[1] = self.regs[NR22] & 0xf8 != 0;
+                self.ch2.timer = self.ch2.period();
+                self.ch2.env.trigger(self.regs[NR22]);
+            }
+            2 => {
+                if self.model == Model::Dmg && self.on[2] && self.ch3.timer <= 2 {
+                    self.garble_wave();
+                }
+                self.on[2] = self.regs[NR30] & 0x80 != 0;
+                self.ch3.pos = 0;
+                self.ch3.timer = self.ch3.period() + 6;
+                self.ch3.since = 2;
+            }
+            _ => {
+                self.on[3] = self.regs[NR42] & 0xf8 != 0;
+                self.ch4.timer = self.noise_period();
+                self.ch4.lfsr = 0x7fff;
+                self.ch4.env.trigger(self.regs[NR42]);
             }
         }
     }
-    fn trigger_pulse2(&mut self) {
-        self.trigger_length(1, 64);
-        let c = &mut self.ch2;
-        c.enabled = c.dac;
-        c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 4) << 16;
-        c.duty_pos = 0;
-        c.vol = self.nr22 >> 4;
-        c.env_period = self.nr22 & 7;
-        c.env_up = self.nr22 & 0x08 != 0;
-        c.env_timer = if c.env_period == 0 { 8 } else { c.env_period };
+
+    /// Starting the wave channel again just as it fetches a sample writes that
+    /// part of a monochrome Game Boy's wave RAM over its start.
+    fn garble_wave(&mut self) {
+        let at = usize::from((self.ch3.pos + 1) & 31) / 2;
+        if at < 4 {
+            self.ch3.ram[0] = self.ch3.ram[at];
+        } else {
+            self.ch3.ram.copy_within(at & !3..(at & !3) + 4, 0);
+        }
     }
-    fn trigger_wave(&mut self) {
-        self.trigger_length(2, 256);
-        let c = &mut self.ch3;
-        c.enabled = c.dac;
-        c.timer = ((2048u16.wrapping_sub(c.freq)) as u64 * 2) << 16;
-        c.pos = 0;
-        c.playing = true;
-        c.ram = self.wave;
+
+    /// NR52 bit 7 cleared: the registers and channels go, wave RAM and a
+    /// monochrome Game Boy's length counters stay.
+    fn power_off(&mut self) {
+        self.regs = [0; 0x17];
+        self.on = [false; 4];
+        self.length_on = [false; 4];
+        if self.model != Model::Dmg {
+            self.length = [0; 4];
+        }
+        self.ch1 = Pulse::default();
+        self.ch2 = Pulse::default();
+        self.sweep = Sweep::default();
+        self.ch3 = Wave { ram: self.ch3.ram, ..Wave::default() };
+        self.ch4 = Noise::default();
     }
-    fn trigger_noise(&mut self) {
-        let period = self.noise_period() as u64;
-        self.trigger_length(3, 64);
-        let c = &mut self.ch4;
-        c.enabled = c.dac;
-        c.lfsr = 0x7fff;
-        c.timer = period << 16;
-        c.vol = self.nr42 >> 4;
-        c.env_period = self.nr42 & 7;
-        c.env_up = self.nr42 & 0x08 != 0;
-        c.env_timer = if c.env_period == 0 { 8 } else { c.env_period };
+
+    /// DIV was written. The sequencer counts on it, so a step may come early.
+    pub fn div_reset(&mut self) {
+        if self.step_in <= SEQUENCER / 2 {
+            self.sequence();
+        }
+        self.step_in = SEQUENCER;
+    }
+
+    // ---- time ------------------------------------------------------------
+
+    /// Let `t` T-cycles pass.
+    pub fn run(&mut self, mut t: u32) {
+        while t > 0 {
+            let now = t.min(self.step_in);
+            if self.power_on() {
+                self.run_pulse(0, now);
+                self.run_pulse(1, now);
+                self.run_wave(now);
+                self.run_noise(now);
+            }
+            if self.capture {
+                self.out.advance(now);
+            } else {
+                self.out.skip(now);
+            }
+            t -= now;
+            self.step_in -= now;
+            if self.step_in == 0 {
+                self.step_in = SEQUENCER;
+                self.sequence();
+            }
+        }
+    }
+
+    fn run_pulse(&mut self, ch: usize, t: u32) {
+        if !self.on[ch] {
+            return;
+        }
+        let gain = self.gain(ch);
+        let c = if ch == 0 { &mut self.ch1 } else { &mut self.ch2 };
+        if c.timer > t {
+            c.timer -= t;
+            return;
+        }
+        let period = c.period();
+        if !self.capture || c.env.vol == 0 || gain == [0, 0] {
+            let steps = (t - c.timer) / period + 1;
+            c.timer = c.timer + steps * period - t;
+            c.pos = (u32::from(c.pos) + steps) as u8 & 7;
+            return;
+        }
+        let mut at = c.timer;
+        let mut level = c.level();
+        while at <= t {
+            c.pos = (c.pos + 1) & 7;
+            let new = c.level();
+            if new != level {
+                let by = [(new - level) * gain[0], (new - level) * gain[1]];
+                self.out.add(at, by);
+                self.level[0] += by[0];
+                self.level[1] += by[1];
+                level = new;
+            }
+            at += period;
+        }
+        c.timer = at - t;
+    }
+
+    fn run_wave(&mut self, t: u32) {
+        if !self.on[2] {
+            return;
+        }
+        if self.ch3.timer > t {
+            self.ch3.timer -= t;
+            self.ch3.since = self.ch3.since.saturating_add(t);
+            return;
+        }
+        let period = self.ch3.period();
+        let last = if self.wave_banks() { 63 } else { 31 };
+        let gain = self.gain(2);
+        if !self.capture || gain == [0, 0] {
+            let steps = (t - self.ch3.timer) / period + 1;
+            self.ch3.timer = self.ch3.timer + steps * period - t;
+            self.ch3.pos = (u32::from(self.ch3.pos) + steps) as u8 & last;
+        } else {
+            let mut at = self.ch3.timer;
+            let mut level = self.wave_level();
+            while at <= t {
+                self.ch3.pos = (self.ch3.pos + 1) & last;
+                let new = self.wave_level();
+                if new != level {
+                    let by = [(new - level) * gain[0], (new - level) * gain[1]];
+                    self.out.add(at, by);
+                    self.level[0] += by[0];
+                    self.level[1] += by[1];
+                    level = new;
+                }
+                at += period;
+            }
+            self.ch3.timer = at - t;
+        }
+        self.ch3.since = period - self.ch3.timer;
+    }
+
+    fn run_noise(&mut self, t: u32) {
+        if !self.on[3] {
+            return;
+        }
+        if self.ch4.timer > t {
+            self.ch4.timer -= t;
+            return;
+        }
+        let period = self.noise_period();
+        let gain = self.gain(3);
+        let vol = i32::from(self.ch4.env.vol);
+        let heard = self.capture && vol != 0 && gain != [0, 0];
+        let short = self.regs[NR43] & 8 != 0;
+        let mut at = self.ch4.timer;
+        while at <= t {
+            let old = self.ch4.lfsr;
+            let bit = (old ^ old >> 1) & 1;
+            let mut new = old >> 1 | bit << 14;
+            if short {
+                new = new & !0x40 | bit << 6;
+            }
+            self.ch4.lfsr = new;
+            if heard && (old ^ new) & 1 != 0 {
+                let by = if new & 1 == 0 { vol } else { -vol };
+                let by = [by * gain[0], by * gain[1]];
+                self.out.add(at, by);
+                self.level[0] += by[0];
+                self.level[1] += by[1];
+            }
+            at += period;
+        }
+        self.ch4.timer = at - t;
     }
 
     fn noise_period(&self) -> u32 {
-        let base = match self.ch4.div {
+        let nr43 = self.regs[NR43];
+        let base = match nr43 & 7 {
             0 => 8,
-            1 => 16,
-            2 => 32,
-            3 => 48,
-            4 => 64,
-            5 => 80,
-            6 => 96,
-            _ => 112,
+            n => u32::from(n) * 16,
         };
-        (base << self.ch4.shift).max(8)
+        // Shifts 14 and 15 never clock the register; that far off is never.
+        base << (nr43 >> 4)
     }
 
-    /// Compute the next shadow frequency for the sweep, disabling the channel
-    /// when it overflows past 2047.
-    /// One sweep frequency calculation on the shadow register: new = shadow
-    /// +/- (shadow >> shift). Addition overflow (> 2047) disables the
-    /// channel. Subtraction can underflow in two's complement; a value
-    /// above 2047 disables the channel too.
-    fn sweep_calc(&mut self) -> u16 {
-        let c = &mut self.ch1;
-        let delta = c.sweep_shadow >> c.sweep_shift;
-        let next = if c.sweep_down {
-            c.sweep_neg_used = true;
-            c.sweep_shadow.wrapping_sub(delta)
+    /// One 512 Hz step: lengths on every other one, sweep on 2 and 6,
+    /// envelopes on 7.
+    fn sequence(&mut self) {
+        let step = self.step;
+        self.step = (step + 1) & 7;
+        if step & 1 == 0 {
+            for ch in 0..4 {
+                if self.length_on[ch] && self.length[ch] > 0 {
+                    self.length[ch] -= 1;
+                    if self.length[ch] == 0 {
+                        self.on[ch] = false;
+                    }
+                }
+            }
+        }
+        if step & 3 == 2 {
+            self.clock_sweep();
+        }
+        if step == 7 {
+            self.ch1.env.clock();
+            self.ch2.env.clock();
+            self.ch4.env.clock();
+        }
+        self.mix();
+    }
+
+    fn clock_sweep(&mut self) {
+        self.sweep.timer = self.sweep.timer.saturating_sub(1);
+        if self.sweep.timer > 0 {
+            return;
+        }
+        self.sweep.timer = if self.sweep.period == 0 { 8 } else { self.sweep.period };
+        if !self.sweep.enabled || self.sweep.period == 0 {
+            return;
+        }
+        let next = self.sweep_next();
+        if next <= 2047 && self.sweep.shift != 0 {
+            self.sweep.shadow = next;
+            self.ch1.freq = next;
+            self.sweep_next();
+        }
+    }
+
+    /// The pitch the sweep would go to; past the top the channel stops.
+    fn sweep_next(&mut self) -> u16 {
+        let s = &mut self.sweep;
+        let by = s.shadow >> s.shift;
+        let next = if s.down {
+            s.went_down = true;
+            s.shadow - by
         } else {
-            c.sweep_shadow.wrapping_add(delta)
+            s.shadow + by
         };
         if next > 2047 {
-            c.enabled = false;
+            self.on[0] = false;
         }
         next
     }
 
-    fn clock_frame_sequencer(&mut self) {
-        let step = self.fs_step;
-        self.fs_step = (self.fs_step + 1) & 7;
-        // Length at steps 0, 2, 4, 6; envelope at 7; sweep at 2 and 6.
-        if step & 1 == 0 {
-            // Length counters.
-            if self.ch1.length_on && self.ch1.length > 0 {
-                self.ch1.length -= 1;
-                if self.ch1.length == 0 {
-                    self.ch1.enabled = false;
-                }
-            }
-            if self.ch2.length_on && self.ch2.length > 0 {
-                self.ch2.length -= 1;
-                if self.ch2.length == 0 {
-                    self.ch2.enabled = false;
-                }
-            }
-            if self.ch3.length_on && self.ch3.length > 0 {
-                self.ch3.length -= 1;
-                if self.ch3.length == 0 {
-                    self.ch3.enabled = false;
-                }
-            }
-            if self.ch4.length_on && self.ch4.length > 0 {
-                self.ch4.length -= 1;
-                if self.ch4.length == 0 {
-                    self.ch4.enabled = false;
-                }
-            }
+    // ---- mixing ----------------------------------------------------------
+
+    fn wave_banks(&self) -> bool {
+        self.model == Model::Agb && self.regs[NR30] & 0x20 != 0
+    }
+
+    fn wave_level(&self) -> i32 {
+        let pos = self.ch3.pos as usize;
+        let second = self.model == Model::Agb && (self.regs[NR30] & 0x40 != 0) != (pos >= 32);
+        let byte = self.ch3.ram[(pos & 31) / 2 + usize::from(second) * 16];
+        let v = i32::from(if pos & 1 == 0 { byte >> 4 } else { byte & 15 });
+        if self.model == Model::Agb && self.regs[NR32] & 0x80 != 0 {
+            return v * 3 / 4;
         }
-        if step == 7 {
-            self.clock_envelope();
-        }
-        if step == 2 || step == 6 {
-            self.clock_sweep();
+        match self.regs[NR32] >> 5 & 3 {
+            0 => 0,
+            n => v >> (n - 1),
         }
     }
 
-    fn clock_envelope(&mut self) {
-        for c in [&mut self.ch1, &mut self.ch2] {
-            if c.enabled && c.env_period != 0 {
-                if c.env_timer > 0 {
-                    c.env_timer -= 1;
-                }
-                if c.env_timer == 0 {
-                    c.env_timer = c.env_period;
-                    if c.env_up {
-                        if c.vol < 15 {
-                            c.vol += 1;
-                        }
-                    } else if c.vol > 0 {
-                        c.vol -= 1;
-                    }
-                }
+    /// What one step of channel `ch` is worth on the left and the right.
+    fn gain(&self, ch: usize) -> [i32; 2] {
+        let (vol, pan) = (self.regs[NR50], self.regs[NR51] >> ch);
+        let side = |on: u8, vol: u8| if on != 0 { ((i32::from(vol & 7) + 1) * 4) >> self.quieter } else { 0 };
+        [side(pan & 0x10, vol >> 4), side(pan & 1, vol)]
+    }
+
+    /// Give `out` the level as it is now, after something else than time
+    /// changed it.
+    fn mix(&mut self) {
+        let levels = [
+            if self.on[0] { self.ch1.level() } else { 0 },
+            if self.on[1] { self.ch2.level() } else { 0 },
+            if self.on[2] { self.wave_level() } else { 0 },
+            if self.on[3] && self.ch4.lfsr & 1 == 0 { i32::from(self.ch4.env.vol) } else { 0 },
+        ];
+        let mut now = self.extra;
+        for (ch, level) in levels.into_iter().enumerate() {
+            let gain = self.gain(ch);
+            now[0] += level * gain[0];
+            now[1] += level * gain[1];
+        }
+        if now != self.level {
+            if self.capture {
+                self.out.add(0, [now[0] - self.level[0], now[1] - self.level[1]]);
             }
-        }
-        let c = &mut self.ch4;
-        if c.enabled && c.env_period != 0 {
-            if c.env_timer > 0 {
-                c.env_timer -= 1;
-            }
-            if c.env_timer == 0 {
-                c.env_timer = c.env_period;
-                if c.env_up {
-                    if c.vol < 15 {
-                        c.vol += 1;
-                    }
-                } else if c.vol > 0 {
-                    c.vol -= 1;
-                }
-            }
+            self.level = now;
         }
     }
 
-    fn clock_sweep(&mut self) {
-        // The sweep timer keeps counting down whether or not the enabled
-        // flag is set (writing period 0 only disables the calculation).
-        if self.ch1.sweep_timer > 0 {
-            self.ch1.sweep_timer -= 1;
-        }
-        if self.ch1.sweep_timer > 0 {
-            return;
-        }
-        self.ch1.sweep_timer = if self.ch1.sweep_period == 0 { 8 } else { self.ch1.sweep_period };
-        if !self.ch1.sweep_enabled || self.ch1.sweep_period == 0 {
-            return;
-        }
-        // A calculation runs on every sweep clock: the overflow check applies
-        // even when the individual step is zero (it just never writes back).
-        let next = self.sweep_calc();
-        if next <= 2047 && self.ch1.sweep_shift != 0 {
-            self.ch1.sweep_shadow = next;
-            self.ch1.freq = next;
-            self.ch1.timer = ((2048u16.wrapping_sub(next)) as u64 * 4) << 16;
-            // A second calculation can also disable the channel.
-            let _ = self.sweep_calc();
-        }
+    /// The Game Boy Advance's own sound on top, and how much quieter (a right
+    /// shift) the four channels are beside it.
+    pub fn set_extra(&mut self, extra: [i32; 2], quieter: u32) {
+        (self.extra, self.quieter) = (extra, quieter);
+        self.mix();
     }
 
-    /// Advance by `t_cycles` T-cycles (the CPU clock) and emit samples.
-    pub fn clock(&mut self, t_cycles: u32) {
-        let t = (t_cycles as u64) << 16;
-        // Channel timers run at the CPU clock, not at sample rate: the
-        // wave RAM access window and the fast pulse frequencies need it.
-        self.advance_channels(t);
-        self.samp_acc += t;
-        self.fs_timer += t;
-        while self.samp_acc >= SAMPLE_PERIOD_Q16 {
-            self.samp_acc -= SAMPLE_PERIOD_Q16;
-            self.emit();
-        }
-        while self.fs_timer >= FS_PERIOD_Q16 {
-            self.fs_timer -= FS_PERIOD_Q16;
-            self.clock_frame_sequencer();
-        }
-    }
-
-    fn advance_channels(&mut self, delta_q16: u64) {
-        if !self.power_on() {
-            return;
-        }
-        // Channel 1
-        if self.ch1.enabled {
-            let period = ((2048u16.wrapping_sub(self.ch1.freq)) as u64 * 4) << 16;
-            let mut rem = delta_q16;
-            while self.ch1.timer <= rem {
-                rem -= self.ch1.timer;
-                self.ch1.timer = period;
-                self.ch1.duty_pos = (self.ch1.duty_pos + 1) & 7;
-            }
-            self.ch1.timer -= rem;
-        }
-        if self.ch2.enabled {
-            let period = ((2048u16.wrapping_sub(self.ch2.freq)) as u64 * 4) << 16;
-            let mut rem = delta_q16;
-            while self.ch2.timer <= rem {
-                rem -= self.ch2.timer;
-                self.ch2.timer = period;
-                self.ch2.duty_pos = (self.ch2.duty_pos + 1) & 7;
-            }
-            self.ch2.timer -= rem;
-        }
-        if self.ch3.enabled {
-            let period = ((2048u16.wrapping_sub(self.ch3.freq)) as u64 * 2) << 16;
-            let mut rem = delta_q16;
-            while self.ch3.timer <= rem {
-                rem -= self.ch3.timer;
-                self.ch3.timer = period;
-                self.ch3.pos = (self.ch3.pos + 1) & 31;
-            }
-            self.ch3.timer -= rem;
-        }
-        if self.ch4.enabled {
-            if self.ch4.timer <= delta_q16 {
-                self.ch4.timer += (self.noise_period() as u64) << 16;
-                let fb = (self.ch4.lfsr & 1) ^ ((self.ch4.lfsr >> 1) & 1);
-                self.ch4.lfsr = (self.ch4.lfsr >> 1) | (fb << 14);
-                if self.ch4.width {
-                    self.ch4.lfsr = (self.ch4.lfsr & !(1 << 6)) | (fb << 6);
-                }
-            } else {
-                self.ch4.timer -= delta_q16;
-            }
-        }
-    }
-
-    /// True when the wave channel is within a few T-cycles of fetching its
-    /// next sample byte (the DMG window where wave RAM access still works).
-    fn wave_fetch_soon(&self) -> bool {
-        const WINDOW_Q16: u64 = 8 << 16;
-        self.ch3.timer <= WINDOW_Q16
-    }
-
-    fn ch1_sample(&self) -> f32 {
-        const DUTY: [u8; 4] = [0b00000001, 0b10000001, 0b10000111, 0b01111110];
-        let bit = (DUTY[self.ch1.duty as usize] >> (7 - self.ch1.duty_pos)) & 1;
-        if bit != 0 { self.ch1.vol as f32 / 15.0 } else { -1.0 }
-    }
-    fn ch2_sample(&self) -> f32 {
-        const DUTY: [u8; 4] = [0b00000001, 0b10000001, 0b10000111, 0b01111110];
-        let bit = (DUTY[self.ch2.duty as usize] >> (7 - self.ch2.duty_pos)) & 1;
-        if bit != 0 { self.ch2.vol as f32 / 15.0 } else { -1.0 }
-    }
-    fn ch3_sample(&self) -> f32 {
-        let byte = self.ch3.ram[(self.ch3.pos / 2) as usize & 0xf];
-        let nib = if self.ch3.pos & 1 == 0 { byte >> 4 } else { byte & 0x0f };
-        let v = match self.ch3.vol_code {
-            0 => 0.0,
-            1 => 1.0,
-            2 => 0.5,
-            _ => 0.25,
-        };
-        // Centre around 0 to avoid a DC pop.
-        ((nib as f32 / 7.5) - 1.0) * v
-    }
-    fn ch4_sample(&self) -> f32 {
-        let bit = self.ch4.lfsr & 1;
-        if bit == 0 { self.ch4.vol as f32 / 15.0 } else { -1.0 }
-    }
-
-    fn emit(&mut self) {
-        if !self.capture || !self.power_on() {
-            return;
-        }
-        let mut left = 0.0f32;
-        let mut right = 0.0f32;
-        let s1 = if self.ch1.enabled { self.ch1_sample() } else { 0.0 };
-        let s2 = if self.ch2.enabled { self.ch2_sample() } else { 0.0 };
-        let s3 = if self.ch3.enabled { self.ch3_sample() } else { 0.0 };
-        let s4 = if self.ch4.enabled { self.ch4_sample() } else { 0.0 };
-        let p = self.nr51;
-        if p & 0x10 != 0 { left += s1; }
-        if p & 0x20 != 0 { left += s2; }
-        if p & 0x40 != 0 { left += s3; }
-        if p & 0x80 != 0 { left += s4; }
-        if p & 0x01 != 0 { right += s1; }
-        if p & 0x02 != 0 { right += s2; }
-        if p & 0x04 != 0 { right += s3; }
-        if p & 0x08 != 0 { right += s4; }
-        let lvol = ((self.nr50 >> 4) & 7) as f32 / 7.0 + 1.0 / 7.0;
-        let rvol = (self.nr50 & 7) as f32 / 7.0 + 1.0 / 7.0;
-        left = left / 4.0 * lvol;
-        right = right / 4.0 * rvol;
-        // A gentle high-pass removes the constant offset of pulse lows.
-        let raw = (left + right) * 0.5;
-        let out = raw - self.hp;
-        self.hp += (raw - self.hp) * 0.02;
-        let s = (out.clamp(-1.0, 1.0) * 32767.0) as i16;
-        // Interleaved stereo.
-        self.samples.push(s);
-        self.samples.push(s);
-    }
-
-    /// Take the samples captured so far and clear the buffer.
-    pub fn drain_samples(&mut self) -> Vec<i16> {
-        let out = std::mem::take(&mut self.samples);
-        if out.capacity() > 1 << 20 {
-            // Give back oversized buffers from a long run.
-            self.samples = Vec::new();
-        } else {
-            self.samples = out.clone();
-        }
-        self.samples.clear();
-        out
-    }
-
-    /// Append captured samples to `out` and keep the buffer's capacity.
+    /// Append the sound made so far to `out`, left and right in turn.
     pub fn drain_into(&mut self, out: &mut Vec<i16>) {
-        out.append(&mut self.samples);
+        self.out.drain_into(out);
     }
+
+    /// Turn sound on or off. Off, a game runs faster.
+    pub fn set_capture(&mut self, on: bool) {
+        if on != self.capture {
+            self.capture = on;
+            self.settle();
+        }
+    }
+
+    /// Hold the present level without a click: after a loaded state, or when
+    /// sound comes back on.
+    pub fn settle(&mut self) {
+        self.mix();
+        self.out.settle(self.level);
+    }
+
+    // ---- save states -----------------------------------------------------
 
     pub fn save(&self, w: &mut Writer) {
-        w.u8(self.nr10);
-        w.u8(self.nr11);
-        w.u8(self.nr12);
-        w.u8(self.nr13);
-        w.u8(self.nr14);
-        w.u8(self.nr21);
-        w.u8(self.nr22);
-        w.u8(self.nr23);
-        w.u8(self.nr24);
-        w.u8(self.nr30);
-        w.u8(self.nr31);
-        w.u8(self.nr32);
-        w.u8(self.nr33);
-        w.u8(self.nr34);
-        w.u8(self.nr41);
-        w.u8(self.nr42);
-        w.u8(self.nr43);
-        w.u8(self.nr44);
-        w.u8(self.nr50);
-        w.u8(self.nr51);
-        w.u8(self.nr52);
-        w.bytes(&self.wave);
-        w.u8(self.fs_step);
-        w.u64(self.fs_timer);
-        w.u64(self.samp_acc);
-        w.u8(self.wave_pos);
-        for c in [&self.ch1, &self.ch2] {
-            w.bool(c.enabled);
-            w.bool(c.dac);
-            w.u16(c.length);
-            w.u16(c.freq);
-            w.u64(c.timer);
-            w.u8(c.duty_pos);
-            w.u8(c.duty);
-            w.u8(c.vol);
-            w.u8(c.env_period);
-            w.u8(c.env_timer);
-            w.bool(c.env_up);
-            w.u8(c.sweep_period);
-            w.u8(c.sweep_timer);
-            w.u8(c.sweep_shift);
-            w.bool(c.sweep_down);
-            w.u16(c.sweep_shadow);
-            w.bool(c.sweep_enabled);
-            w.bool(c.sweep_neg_used);
-            w.bool(c.length_on);
+        w.bytes(&self.regs);
+        for ch in 0..4 {
+            w.bool(self.on[ch]);
+            w.bool(self.length_on[ch]);
+            w.u16(self.length[ch]);
         }
-        let c = &self.ch3;
-        w.bool(c.enabled);
-        w.bool(c.dac);
-        w.u16(c.length);
-        w.u16(c.freq);
-        w.u64(c.timer);
-        w.u8(c.pos);
-        w.u8(c.vol_code);
-        w.bool(c.length_on);
-        w.bytes(&c.ram);
-        w.bool(c.playing);
-        let c = &self.ch4;
-        w.bool(c.enabled);
-        w.bool(c.dac);
-        w.u16(c.length);
-        w.u64(c.timer);
-        w.u8(c.shift);
-        w.u8(c.div);
-        w.bool(c.width);
-        w.u16(c.lfsr);
-        w.u8(c.vol);
-        w.u8(c.env_period);
-        w.u8(c.env_timer);
-        w.bool(c.env_up);
-        w.bool(c.length_on);
+        let env = |w: &mut Writer, e: &Envelope| {
+            w.bytes(&[e.vol, e.period, e.timer, u8::from(e.up)]);
+        };
+        for c in [&self.ch1, &self.ch2] {
+            w.u16(c.freq);
+            w.u32(c.timer);
+            w.bytes(&[c.duty, c.pos]);
+            env(w, &c.env);
+        }
+        let s = &self.sweep;
+        w.bytes(&[s.period, s.timer, s.shift]);
+        w.u16(s.shadow);
+        w.bool(s.down);
+        w.bool(s.enabled);
+        w.bool(s.went_down);
+        w.u16(self.ch3.freq);
+        w.u32(self.ch3.timer);
+        w.u8(self.ch3.pos);
+        w.u32(self.ch3.since);
+        w.bytes(&self.ch3.ram);
+        w.u32(self.ch4.timer);
+        w.u16(self.ch4.lfsr);
+        env(w, &self.ch4.env);
+        w.u8(self.step);
+        w.u32(self.step_in);
+        w.u32(self.out.phase());
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
-        self.nr10 = r.u8()?;
-        self.nr11 = r.u8()?;
-        self.nr12 = r.u8()?;
-        self.nr13 = r.u8()?;
-        self.nr14 = r.u8()?;
-        self.nr21 = r.u8()?;
-        self.nr22 = r.u8()?;
-        self.nr23 = r.u8()?;
-        self.nr24 = r.u8()?;
-        self.nr30 = r.u8()?;
-        self.nr31 = r.u8()?;
-        self.nr32 = r.u8()?;
-        self.nr33 = r.u8()?;
-        self.nr34 = r.u8()?;
-        self.nr41 = r.u8()?;
-        self.nr42 = r.u8()?;
-        self.nr43 = r.u8()?;
-        self.nr44 = r.u8()?;
-        self.nr50 = r.u8()?;
-        self.nr51 = r.u8()?;
-        self.nr52 = r.u8()?;
-        self.wave.copy_from_slice(r.bytes(16)?);
-        self.fs_step = r.u8()?;
-        self.fs_timer = r.u64()?;
-        self.samp_acc = r.u64()?;
-        self.wave_pos = r.u8()?;
-        for c in [&mut self.ch1, &mut self.ch2] {
-            c.enabled = r.bool()?;
-            c.dac = r.bool()?;
-            c.length = r.u16()?;
-            c.freq = r.u16()?;
-            c.timer = r.u64()?;
-            c.duty_pos = r.u8()?;
-            c.duty = r.u8()?;
-            c.vol = r.u8()?;
-            c.env_period = r.u8()?;
-            c.env_timer = r.u8()?;
-            c.env_up = r.bool()?;
-            c.sweep_period = r.u8()?;
-            c.sweep_timer = r.u8()?;
-            c.sweep_shift = r.u8()?;
-            c.sweep_down = r.bool()?;
-            c.sweep_shadow = r.u16()?;
-            c.sweep_enabled = r.bool()?;
-            c.sweep_neg_used = r.bool()?;
-            c.length_on = r.bool()?;
+        self.regs.copy_from_slice(r.bytes(0x17)?);
+        for ch in 0..4 {
+            self.on[ch] = r.bool()?;
+            self.length_on[ch] = r.bool()?;
+            self.length[ch] = r.u16()?.min(256);
         }
-        let c = &mut self.ch3;
-        c.enabled = r.bool()?;
-        c.dac = r.bool()?;
-        c.length = r.u16()?;
-        c.freq = r.u16()?;
-        c.timer = r.u64()?;
-        c.pos = r.u8()?;
-        c.vol_code = r.u8()?;
-        c.length_on = r.bool()?;
-        c.ram.copy_from_slice(r.bytes(16)?);
-        c.playing = r.bool()?;
-        let c = &mut self.ch4;
-        c.enabled = r.bool()?;
-        c.dac = r.bool()?;
-        c.length = r.u16()?;
-        c.timer = r.u64()?;
-        c.shift = r.u8()?;
-        c.div = r.u8()?;
-        c.width = r.bool()?;
-        c.lfsr = r.u16()?;
-        c.vol = r.u8()?;
-        c.env_period = r.u8()?;
-        c.env_timer = r.u8()?;
-        c.env_up = r.bool()?;
-        c.length_on = r.bool()?;
+        let env = |r: &mut Reader| -> Result<Envelope, String> {
+            Ok(Envelope { vol: r.u8()? & 15, period: r.u8()? & 7, timer: r.u8()?, up: r.bool()? })
+        };
+        // A channel that is on has a step to come.
+        let on = self.on.map(u32::from);
+        for (c, on) in [&mut self.ch1, &mut self.ch2].into_iter().zip(on) {
+            c.freq = r.u16()? & 0x7ff;
+            c.timer = r.u32()?.clamp(on, 8192);
+            c.duty = r.u8()? & 3;
+            c.pos = r.u8()? & 7;
+            c.env = env(r)?;
+        }
+        let s = &mut self.sweep;
+        (s.period, s.timer, s.shift) = (r.u8()? & 7, r.u8()?, r.u8()? & 7);
+        s.shadow = r.u16()? & 0x7ff;
+        (s.down, s.enabled, s.went_down) = (r.bool()?, r.bool()?, r.bool()?);
+        self.ch3.freq = r.u16()? & 0x7ff;
+        self.ch3.timer = r.u32()?.clamp(on[2], 8192);
+        self.ch3.pos = r.u8()? & if self.model == Model::Agb { 63 } else { 31 };
+        self.ch3.since = r.u32()?;
+        self.ch3.ram.copy_from_slice(r.bytes(32)?);
+        self.ch4.timer = r.u32()?.max(on[3]);
+        self.ch4.lfsr = r.u16()?;
+        self.ch4.env = env(r)?;
+        self.step = r.u8()? & 7;
+        self.step_in = r.u32()?.clamp(1, SEQUENCER);
+        let phase = r.u32()?;
+        self.settle();
+        self.out.set_phase(phase);
         Ok(())
     }
 }
@@ -1017,49 +784,147 @@ impl Apu {
 mod tests {
     use super::*;
 
-    /// Channel timers run at the CPU clock, not at sample rate: a fast
-    /// pulse frequency must complete many duty steps in one sample period.
-    #[test]
-    fn pulse_timer_runs_at_cpu_clock() {
-        let mut a = Apu::new();
-        a.write(0xff26, 0x80); // power on
+    fn playing(freq: u16) -> Apu {
+        let mut a = Apu::new(Model::Dmg);
+        a.write(0xff26, 0);
+        a.write(0xff26, 0x80);
         a.write(0xff24, 0x77);
         a.write(0xff25, 0xff);
-        a.write(0xff11, 0x80); // 50% duty
-        a.write(0xff12, 0xf0); // full volume, DAC on
-        a.write(0xff13, 0xf8); // freq low
-        a.write(0xff14, 0x87); // trigger, freq high = 7 -> 0x7f8
-        // Period = (2048-0x7f8)*4 = 32 T-cycles. In 1000 T, ~31 duty steps.
-        let before = a.ch1.duty_pos;
-        for _ in 0..250 {
-            a.clock(4);
-        }
-        assert_ne!(a.ch1.duty_pos, before);
+        a.write(0xff11, 0x80); // 50%
+        a.write(0xff12, 0xf0); // full volume, no envelope
+        a.write(0xff13, freq as u8);
+        a.write(0xff14, 0x80 | (freq >> 8) as u8);
+        a
     }
 
-    /// NR33 updates the wave frequency without touching the countdown; a
-    /// period change has to take effect on the next reload (cgb 12 test 7).
+    fn sound(a: &mut Apu) -> Vec<i16> {
+        let mut out = Vec::new();
+        a.drain_into(&mut out);
+        out
+    }
+
+    /// Rising edges a second in the left channel, once it has settled.
+    fn pitch(samples: &[i16]) -> usize {
+        let left: Vec<i16> = samples.iter().step_by(2).skip(22_050).copied().collect();
+        left.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count() * 2
+    }
+
     #[test]
-    fn wave_frequency_follows_nr33() {
-        let mut a = Apu::with_mode(true);
-        a.write(0xff26, 0x80);
-        a.write(0xff30, 0x00);
-        a.write(0xff31, 0x11);
+    fn a_pulse_plays_its_note() {
+        // 131072 / (2048 - 1750) = 440 Hz.
+        let mut a = playing(1750);
+        a.run(CLOCK_HZ);
+        let s = sound(&mut a);
+        assert_eq!(s.len(), 2 * SAMPLE_RATE as usize);
+        assert!((438..=441).contains(&pitch(&s)), "{}", pitch(&s));
+    }
+
+    #[test]
+    fn nr13_alone_changes_the_note() {
+        // Vibrato writes only the low byte.
+        let mut a = playing(1750);
+        a.write(0xff13, 0x00); // 1536: 256 Hz
+        a.run(CLOCK_HZ);
+        let p = pitch(&sound(&mut a));
+        assert!((254..=257).contains(&p), "{p}");
+    }
+
+    #[test]
+    fn volume_0_is_silent_and_panning_picks_a_side() {
+        let mut a = playing(1750);
+        a.write(0xff25, 0x10); // left only
+        a.run(CLOCK_HZ / 4);
+        let s = sound(&mut a);
+        let peak = |c: usize| s.iter().skip(8000 + c).step_by(2).map(|v| v.abs()).max().unwrap();
+        assert!(peak(0) > 2000, "{}", peak(0));
+        assert!(peak(1) < 40, "{}", peak(1));
+        a.write(0xff12, 0x08); // volume 0, converter on
+        a.write(0xff14, 0x86);
+        a.run(CLOCK_HZ);
+        assert!(sound(&mut a).iter().skip(60_000).all(|v| v.abs() < 4));
+    }
+
+    #[test]
+    fn noise_steps_at_its_own_rate() {
+        let mut a = playing(0);
+        a.write(0xff21, 0xf0);
+        a.write(0xff22, 0x00); // every 8 T-cycles
+        a.write(0xff23, 0x80);
+        let (mut lfsr, mut steps) = (0x7fffu16, 0);
+        a.run(8 * 1000);
+        while lfsr != a.ch4.lfsr && steps < 5000 {
+            let bit = (lfsr ^ lfsr >> 1) & 1;
+            lfsr = lfsr >> 1 | bit << 14;
+            steps += 1;
+        }
+        assert_eq!(steps, 1000);
+    }
+
+    #[test]
+    fn time_in_one_go_or_in_steps_is_the_same() {
+        let make = |parts: &[u32]| {
+            let mut a = playing(1900);
+            for (addr, v) in [(0xff10, 0x15), (0xff30, 0x5a), (0xff1a, 0x80), (0xff1c, 0x20)] {
+                a.write(addr, v);
+            }
+            for (addr, v) in [(0xff1d, 0x80), (0xff1e, 0x86), (0xff21, 0xa3), (0xff22, 0x32), (0xff23, 0x80)] {
+                a.write(addr, v);
+            }
+            let mut left = 400_000;
+            for t in parts.iter().cycle() {
+                let t = left.min(*t);
+                a.run(t);
+                left -= t;
+                if left == 0 {
+                    break;
+                }
+            }
+            let mut w = Writer::new();
+            a.save(&mut w);
+            (w.bytes, sound(&mut a))
+        };
+        assert_eq!(make(&[4]), make(&[400_000]));
+        assert_eq!(make(&[4]), make(&[12, 700, 4, 90_000]));
+    }
+
+    #[test]
+    fn silence_does_not_change_the_state() {
+        let run = |capture| {
+            let mut a = playing(1900);
+            a.set_capture(capture);
+            a.write(0xff21, 0xa3);
+            a.write(0xff23, 0x80);
+            a.run(1_000_000);
+            let mut w = Writer::new();
+            a.save(&mut w);
+            w.bytes
+        };
+        assert!(run(true) == run(false));
+    }
+
+    #[test]
+    fn a_state_loads_back_the_same() {
+        let mut a = playing(1900);
+        a.run(123_456);
+        let mut w = Writer::new();
+        a.save(&mut w);
+        let mut b = Apu::new(Model::Dmg);
+        b.load(&mut Reader::new(&w.bytes)).unwrap();
+        let mut again = Writer::new();
+        b.save(&mut again);
+        assert_eq!(w.bytes, again.bytes);
+    }
+
+    #[test]
+    fn nr33_waits_for_the_next_sample() {
+        let mut a = Apu::new(Model::Cgb);
         a.write(0xff1a, 0x80);
-        a.write(0xff1c, 0x20);
         a.write(0xff1d, 0x00);
-        a.write(0xff1e, 0x87); // trigger, freq 0x700
-        a.write(0xff1d, 0xf0); // NR33 low byte -> freq 0x7f0
-        assert_eq!(a.ch3.freq, 0x7f0);
-        // The in-flight countdown is still the old 512 T one; after it fires
-        // the reload uses the new fast period of (2048-0x7f0)*2 = 32 T.
-        for _ in 0..128 {
-            a.clock(4); // 512 T
-        }
+        a.write(0xff1e, 0x87); // $700: 512 T-cycles a sample
+        a.write(0xff1d, 0xf0); // $7F0: 32
+        a.run(512 + 6);
         assert_eq!(a.ch3.pos, 1);
-        for _ in 0..16 {
-            a.clock(4); // 64 T = two more 32 T steps
-        }
+        a.run(64);
         assert_eq!(a.ch3.pos, 3);
     }
 }

@@ -1,6 +1,7 @@
-//! Cheat codes: Game Boy GameShark (`01FF16D0`, RAM) and Game Boy Game Genie
-//! (`0A1-B9F`, ROM). [`Cheats`] is one game's list, kept as a text file
-//! `<rom>.ezgb-cheats`, one per line:
+//! Cheat codes: Game Boy GameShark (`01FF16D0`, RAM) and Game Genie
+//! (`0A1-B9F`, ROM), Game Boy Advance CodeBreaker (`82001234:0063`) and plain
+//! addresses (`02001234:63`). [`Cheats`] is one game's list, kept as a text
+//! file, one per line:
 //!
 //! ```text
 //! [x] 01FF16D0 Infinite lives
@@ -28,10 +29,16 @@
 //! byte the cartridge would return matches the compare value (if there is
 //! one). It does not change the cartridge's ROM, and it is not part of a save
 //! state.
+//!
+//! CodeBreaker: eight hex digits and four, `taaaaaaa:vvvv`. The type `t` is 3
+//! or 8 (write a byte or a halfword), 2, 6 or E (set bits, keep bits, add), 4
+//! (a row of halfwords, laid out by the code after it), or a condition on the
+//! code after it: 7, A, B, C and F compare memory, D the buttons. 0 and 1 only
+//! told the cheat cartridge about the game. Encrypted codes (9), and those of
+//! the GameShark and Action Replay, are not read. A plain address is written
+//! with as many bytes as its value has: 2, 4 or 8 digits.
 
-use std::fmt;
-
-/// One cheat: where it writes / patches and the byte.
+/// One thing a cheat does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
     /// Write `value` to RAM `addr` before every frame.
@@ -39,30 +46,13 @@ pub enum Code {
     /// When ROM `addr` is read and the cartridge returns `compare` (if set),
     /// return `value` instead.
     Rom { addr: u16, value: u8, compare: Option<u8> },
-}
-
-impl Code {
-    /// The address this code touches.
-    pub fn addr(self) -> u16 {
-        match self {
-            Code::Ram { addr, .. } | Code::Rom { addr, .. } => addr,
-        }
-    }
-
-    /// The byte it writes / substitutes.
-    pub fn value(self) -> u8 {
-        match self {
-            Code::Ram { value, .. } | Code::Rom { value, .. } => value,
-        }
-    }
-
-    /// The compare value, for ROM codes that have one.
-    pub fn compare(self) -> Option<u8> {
-        match self {
-            Code::Ram { .. } => None,
-            Code::Rom { compare, .. } => compare,
-        }
-    }
+    /// Game Boy Advance: write the low `bytes` of `value` before every frame.
+    Hold { addr: u32, value: u32, bytes: u8 },
+    /// Game Boy Advance: a CodeBreaker code of this type.
+    Breaker { kind: u8, addr: u32, value: u16 },
+    /// Game Boy Advance: `count` halfwords, `stride` bytes apart, each `add`
+    /// more than the one before.
+    Row { addr: u32, value: u16, count: u16, add: u16, stride: u16 },
 }
 
 /// What a line of the cheat file is: either a real cheat or a remark/typo
@@ -76,14 +66,14 @@ struct Cheat {
 }
 
 impl Cheat {
-    fn read(line: &str) -> Cheat {
+    fn read(line: &str, gba: bool) -> Cheat {
         let line = line.trim();
         let (on, text) = match line.strip_prefix("[ ]") {
             Some(text) => (false, text),
             None => (true, line.strip_prefix("[x]").unwrap_or(line)),
         };
-        let (code, name) = text.trim().split_once(char::is_whitespace).unwrap_or((text.trim(), ""));
-        match read_codes(code) {
+        let (code, name) = split(text, gba);
+        match read_codes(code, gba) {
             Some((code, codes)) => Cheat { on, code, name: name.trim().into(), codes },
             None => Cheat { on: false, code: String::new(), name: line.into(), codes: Vec::new() },
         }
@@ -107,6 +97,24 @@ impl Cheat {
 
 /// What a text that is no code gets told.
 pub const NOT_A_CODE: &str = "Not a code. They look like 01FF16D0 or 0A1-B9F";
+pub const NOT_A_GBA_CODE: &str = "Not a code. They look like 82001234:0063 or 02001234:63";
+
+/// The code a line starts with, and its name after that.
+fn split(line: &str, gba: bool) -> (&str, &str) {
+    let line = line.trim();
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut end = line.find(char::is_whitespace).unwrap_or(line.len());
+    // Lists print a CodeBreaker code as two words.
+    if gba && hex(&line[..end], 8) {
+        let rest = &line[end..];
+        let word = rest.trim_start();
+        let n = word.find(char::is_whitespace).unwrap_or(word.len());
+        if hex(&word[..n], 4) {
+            end = line.len() - word.len() + n;
+        }
+    }
+    (&line[..end], line[end..].trim())
+}
 
 /// What choosing an item of the cheat menu did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,14 +132,21 @@ pub struct Cheats {
     list: Vec<Cheat>,
     /// The menu asks which one to remove.
     removing: bool,
+    /// The codes are for a Game Boy Advance game.
+    gba: bool,
 }
 
 impl Cheats {
+    /// No cheats yet, for a game of either console.
+    pub fn new(gba: bool) -> Cheats {
+        Cheats { gba, ..Cheats::default() }
+    }
+
     /// Read a cheat file: one per line, `[x] 01FF16D0 Infinite lives`, with
     /// `[ ]` for one that is off.
-    pub fn from_text(text: &str) -> Cheats {
-        let list = text.lines().filter(|l| !l.trim().is_empty()).map(Cheat::read).collect();
-        Cheats { list, removing: false }
+    pub fn from_text(text: &str, gba: bool) -> Cheats {
+        let lines = text.lines().filter(|l| !l.trim().is_empty());
+        Cheats { list: lines.map(|l| Cheat::read(l, gba)).collect(), ..Cheats::new(gba) }
     }
 
     pub fn to_text(&self) -> String {
@@ -143,9 +158,15 @@ impl Cheats {
         self.list.iter().filter(|c| c.on).flat_map(|c| c.codes.iter().copied()).collect()
     }
 
+    /// Add what was typed on one line: a code, then its name if it has one.
+    pub fn add_line(&mut self, line: &str) -> Result<(), String> {
+        let (code, name) = split(line, self.gba);
+        self.add(code, name)
+    }
+
     /// Add one, switched on.
     pub fn add(&mut self, code: &str, name: &str) -> Result<(), String> {
-        let (code, codes) = read_codes(code).ok_or(NOT_A_CODE)?;
+        let (code, codes) = read_codes(code, self.gba).ok_or(if self.gba { NOT_A_GBA_CODE } else { NOT_A_CODE })?;
         let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
         self.list.push(Cheat { on: true, code, name, codes });
         Ok(())
@@ -199,11 +220,50 @@ impl Cheats {
     }
 }
 
-/// Read one or more codes, GameShark or Game Genie, `+`, `,` or spaces
+/// Read one or more codes of either console: one word, and what they do.
+fn read_codes(text: &str, gba: bool) -> Option<(String, Vec<Code>)> {
+    if gba { read_gba_codes(text) } else { read_gb_codes(text) }
+}
+
+/// Game Boy Advance codes, `address:value`, with `+` between them.
+fn read_gba_codes(text: &str) -> Option<(String, Vec<Code>)> {
+    let text = text.to_ascii_uppercase();
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    let (mut words, mut codes, mut row) = (Vec::new(), Vec::new(), None);
+    let mut parts = text.split(|c: char| c.is_whitespace() || "+,:-".contains(c)).filter(|p| !p.is_empty());
+    while let Some(part) = parts.next() {
+        let (addr, value) = if part.len() == 8 { (part, parts.next()?) } else { part.split_at_checked(8)? };
+        if addr.len() != 8 || !matches!(value.len(), 2 | 4 | 8) || !hex(addr) || !hex(value) {
+            return None;
+        }
+        words.push(format!("{addr}:{value}"));
+        let (n, v) = (u32::from_str_radix(addr, 16).ok()?, u32::from_str_radix(value, 16).ok()?);
+        if let Some((addr, value)) = row.take() {
+            // How the row before goes on: iiiicccc:ssss.
+            let (add, count) = ((n >> 16) as u16, n as u16);
+            codes.push(Code::Row { addr, value, count, add, stride: v as u16 });
+            continue;
+        }
+        let (kind, addr) = ((n >> 28) as u8, n & 0x0fff_ffff);
+        codes.push(match kind {
+            0 if matches!(addr >> 24, 2 | 3) => Code::Hold { addr, value: v, bytes: value.len() as u8 / 2 },
+            _ if value.len() != 4 => return None,
+            4 => {
+                row = Some((addr, v as u16));
+                continue;
+            }
+            5 | 9 => return None,
+            _ => Code::Breaker { kind, addr, value: v as u16 },
+        });
+    }
+    (!codes.is_empty() && row.is_none()).then(|| (words.join("+"), codes))
+}
+
+/// Game Boy codes, GameShark or Game Genie, `+`, `,` or spaces
 /// between them. Returns them as one word (the text the file keeps), and what
 /// they do. A Game Genie code must have its hyphens (`DDD-DDD`, or
 /// `DDD-DDD-DDD` with a compare byte).
-fn read_codes(text: &str) -> Option<(String, Vec<Code>)> {
+fn read_gb_codes(text: &str) -> Option<(String, Vec<Code>)> {
     let packed: String = text.chars().filter(|c| !c.is_whitespace() && !"+,:".contains(*c)).collect();
     let packed = packed.to_ascii_uppercase();
     let (mut words, mut codes, mut rest) = (Vec::new(), Vec::new(), packed.as_str());
@@ -265,38 +325,16 @@ fn decode(digits: &str) -> Option<Code> {
     }
 }
 
-impl fmt::Display for Code {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Code::Ram { addr, value } => {
-                write!(f, "01{value:02X}{:02X}{:02X}", *addr as u8, (*addr >> 8) as u8)
-            }
-            Code::Rom { addr, value, compare } => {
-                let d2 = (addr >> 8) & 0xF;
-                let d3 = (addr >> 4) & 0xF;
-                let d4 = addr & 0xF;
-                let d5 = 0xF - ((addr >> 12) & 0xF);
-                write!(f, "{value:02X}{d2:X}-{d3:X}{d4:X}{d5:X}")?;
-                if let Some(c) = compare {
-                    let num = (c ^ 0x45).rotate_left(2) ^ 0xff;
-                    let d6 = num >> 4;
-                    let d7 = d6 ^ 0x08;
-                    let d8 = num & 0xF;
-                    write!(f, "-{d6:X}{d7:X}{d8:X}")
-                } else {
-                    Ok(())
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn codes(text: &str) -> Option<Vec<(u16, u8)>> {
-        read_codes(text).map(|(_, c)| c.iter().map(|c| (c.addr(), c.value())).collect())
+        let pair = |c: &Code| match *c {
+            Code::Ram { addr, value } | Code::Rom { addr, value, .. } => (addr, value),
+            _ => panic!("{c:?} is no Game Boy code"),
+        };
+        read_gb_codes(text).map(|(_, c)| c.iter().map(pair).collect())
     }
 
     #[test]
@@ -310,32 +348,24 @@ mod tests {
     #[test]
     fn game_genie_examples_decode_as_published() {
         // 0A1-B9F: Addams Family, address 01B9 gets 0A, no compare.
-        assert_eq!(read_codes("0A1-B9F").unwrap().1, vec![Code::Rom { addr: 0x01B9, value: 0x0A, compare: None }]);
+        assert_eq!(read_gb_codes("0A1-B9F").unwrap().1, vec![Code::Rom { addr: 0x01B9, value: 0x0A, compare: None }]);
         // 068-5FF-E66: Adventure Island, 085F: 03 -> 06.
         assert_eq!(
-            read_codes("068-5FF-E66").unwrap().1,
+            read_gb_codes("068-5FF-E66").unwrap().1,
             vec![Code::Rom { addr: 0x085F, value: 0x06, compare: Some(0x03) }]
         );
         // 05D-49C-E62: Super Mario Land, 3D49: 02 -> 05.
         assert_eq!(
-            read_codes("05D-49C-E62").unwrap().1,
+            read_gb_codes("05D-49C-E62").unwrap().1,
             vec![Code::Rom { addr: 0x3D49, value: 0x05, compare: Some(0x02) }]
         );
-    }
-
-    #[test]
-    fn codes_round_trip_through_display() {
-        for text in ["0A1-B9F", "068-5FF-E66", "05D-49C-E62", "001-5CA-E62", "01FF16D0"] {
-            let c = read_codes(text).unwrap().1[0];
-            assert_eq!(c.to_string(), text.to_ascii_uppercase(), "{text}");
-        }
     }
 
     /// Cross-check against the gbgenie reference decode (digit positions are
     /// the whole format).
     #[test]
     fn game_genie_matches_the_reference_decode() {
-        let c = read_codes("001-5CA-E62").unwrap().1[0];
+        let c = read_gb_codes("001-5CA-E62").unwrap().1[0];
         assert_eq!(c, Code::Rom { addr: 0x515C, value: 0x00, compare: Some(0x02) });
     }
 
@@ -352,17 +382,17 @@ mod tests {
         }
         // Game Genie addresses must be in ROM (0x0000-0x7FFF): top nibble 8+
         // means digit 6 is below 8.
-        assert_eq!(read_codes("0A1-B9F"), Some(("0A1-B9F".into(), vec![Code::Rom { addr: 0x01B9, value: 0x0A, compare: None }])));
+        assert_eq!(read_gb_codes("0A1-B9F"), Some(("0A1-B9F".into(), vec![Code::Rom { addr: 0x01B9, value: 0x0A, compare: None }])));
         assert_eq!(codes("0A1-B90"), None);
     }
 
     #[test]
     fn a_file_keeps_every_line() {
         let text = "# from a magazine\n[x] 01FF16D0 Infinite lives\n[ ] 0A1-B9F\n0102 12 typo\n";
-        let list = Cheats::from_text(text);
+        let list = Cheats::from_text(text, false);
         assert_eq!(list.to_text(), text);
         assert_eq!(list.codes(), [Code::Ram { addr: 0xD016, value: 0xFF }]);
-        assert_eq!(Cheats::from_text("\n01ff16d0\tLives\r\n").to_text(), "[x] 01FF16D0 Lives\n");
+        assert_eq!(Cheats::from_text("\n01ff16d0\tLives\r\n", false).to_text(), "[x] 01FF16D0 Lives\n");
     }
 
     #[test]
@@ -370,9 +400,9 @@ mod tests {
         let mut c = Cheats::default();
         assert_eq!(c.items(), ["Add a code..."]);
         assert_eq!(c.choose(0), Choice::Add);
-        assert!(c.add("01FF16D", "").is_err());
-        c.add("01FF16D0", " Always\n99 ").unwrap();
-        c.add("0A1-B9F", "").unwrap();
+        assert!(c.add_line("01FF16D").is_err());
+        c.add_line("01FF16D0  Always\n99").unwrap();
+        c.add_line("0A1-B9F").unwrap();
         assert_eq!(c.items(), ["[x] Always 99", "[x] 0A1-B9F", "Add a code...", "Remove a code..."]);
         assert_eq!(c.choose(0), Choice::Changed);
         assert_eq!(c.codes(), [Code::Rom { addr: 0x01B9, value: 0x0A, compare: None }]);
@@ -382,5 +412,37 @@ mod tests {
         c.choose(3);
         assert_eq!(c.choose(1), Choice::Changed);
         assert_eq!(c.to_text(), "[ ] 01FF16D0 Always 99\n");
+    }
+
+    #[test]
+    fn game_boy_advance_codes_are_read() {
+        let codes = |text: &str| read_codes(text, true).map(|(_, c)| c);
+        assert_eq!(codes("02001234:63"), Some(vec![Code::Hold { addr: 0x0200_1234, value: 0x63, bytes: 1 }]));
+        assert_eq!(codes("030012340063"), Some(vec![Code::Hold { addr: 0x0300_1234, value: 0x63, bytes: 2 }]));
+        assert_eq!(codes("03001234:12345678"), Some(vec![Code::Hold { addr: 0x0300_1234, value: 0x1234_5678, bytes: 4 }]));
+        assert_eq!(
+            codes("d0000020:0100+82001234:03e7"),
+            Some(vec![
+                Code::Breaker { kind: 0xd, addr: 0x20, value: 0x100 },
+                Code::Breaker { kind: 8, addr: 0x0200_1234, value: 999 },
+            ])
+        );
+        assert_eq!(
+            codes("42001000:0001+00020010:0004"),
+            Some(vec![Code::Row { addr: 0x0200_1000, value: 1, count: 0x10, add: 2, stride: 4 }])
+        );
+        assert_eq!(codes("72000010 0001 82001234 0063"), codes("72000010:0001+820012340063"));
+        // Encrypted, a row without its other half, GameShark, a Game Boy code.
+        for bad in ["", "9ABCDEF0:1234", "42001000:0001", "82001234:63", "8E883EFF:92E9660D", "01FF16D0", "0A1-B9F", "0200123X:63"] {
+            assert_eq!(codes(bad), None, "{bad}");
+        }
+        // As lists print them, and as they are kept.
+        let mut c = Cheats::new(true);
+        c.add_line("82001234 03E7  Lots of money").unwrap();
+        c.add("02001235:FF", "Lives").unwrap();
+        c.add_line("02001236:FF").unwrap();
+        assert_eq!(c.to_text(), "[x] 82001234:03E7 Lots of money\n[x] 02001235:FF Lives\n[x] 02001236:FF\n");
+        assert_eq!(Cheats::from_text(&c.to_text(), true), c);
+        assert_eq!(c.add("01FF16D0", "").unwrap_err(), NOT_A_GBA_CODE);
     }
 }

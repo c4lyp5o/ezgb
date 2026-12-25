@@ -88,6 +88,9 @@ impl<'a> Reader<'a> {
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
         self.take(n)
     }
+    pub fn at_end(&self) -> bool {
+        self.at == self.data.len()
+    }
     /// Reject trailing garbage, so a state can only come from this version.
     pub fn finish(&self) -> Result<(), String> {
         if self.at != self.data.len() {

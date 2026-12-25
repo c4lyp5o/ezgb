@@ -58,6 +58,9 @@ mod imp {
     const EV_KEY: u16 = 1;
     const EV_ABS: u16 = 3;
     const BTN_SOUTH: u16 = 0x130;
+    const ABS_Z: u16 = 2;
+    const ABS_RX: u16 = 3;
+    const ABS_RZ: u16 = 5;
     /// `struct input_event`: a `timeval`, then type, code and value.
     const EVENT_SIZE: usize = 2 * size_of::<usize>() + 8;
     const RESCAN: Duration = Duration::from_secs(3);
@@ -74,6 +77,11 @@ mod imp {
         stick: [i32; 2],
         /// (min, max) of ABS_X and ABS_Y.
         range: [(i32, i32); 2],
+        /// Analogue triggers: the value and the largest it gets (0 when the
+        /// pad has none).
+        trigger: [(i32, i32); 2],
+        /// The left and top face buttons report each other's codes.
+        pub(super) swap_xy: bool,
     }
 
     impl State {
@@ -83,10 +91,14 @@ mod imp {
                     let bit = match code {
                         0x130 => B::SOUTH,
                         0x131 => B::EAST,
+                        0x133 if self.swap_xy => B::WEST,
                         0x133 => B::NORTH,
+                        0x134 if self.swap_xy => B::NORTH,
                         0x134 => B::WEST,
                         0x136 => B::LB,
                         0x137 => B::RB,
+                        0x138 => B::LT,
+                        0x139 => B::RT,
                         0x13a => B::BACK,
                         0x13b => B::START,
                         0x220 => B::UP,
@@ -103,6 +115,8 @@ mod imp {
                 }
                 EV_ABS => match code {
                     0 | 1 => self.stick[code as usize] = value,
+                    ABS_Z => self.trigger[0].0 = value,
+                    ABS_RZ => self.trigger[1].0 = value,
                     // The hat: -1, 0 or 1 per axis.
                     0x10 => {
                         self.hat = (self.hat & !(B::LEFT | B::RIGHT)) | stick(value, -1, 1, B::LEFT, B::RIGHT);
@@ -116,9 +130,17 @@ mod imp {
             }
         }
 
+        #[cfg(test)]
+        pub(super) fn with_triggers(max: i32) -> Self {
+            Self { trigger: [(0, max); 2], ..Self::default() }
+        }
+
         pub(super) fn buttons(&self) -> u16 {
             let [(x0, x1), (y0, y1)] = self.range;
+            let pulled = |(value, max): (i32, i32), bit| if max > 0 && value > max / 2 { bit } else { 0 };
             self.keys
+                | pulled(self.trigger[0], B::LT)
+                | pulled(self.trigger[1], B::RT)
                 | self.hat
                 | stick(self.stick[0], x0, x1, B::LEFT, B::RIGHT)
                 | stick(self.stick[1], y0, y1, B::UP, B::DOWN)
@@ -162,6 +184,14 @@ mod imp {
                     state.range[axis] = abs_range(&file, axis as u32).unwrap_or((-32768, 32767));
                     state.stick[axis] = (state.range[axis].0 + state.range[axis].1) / 2;
                 }
+                // On pads whose right stick is RX/RY, Z and RZ are the
+                // triggers; on others they are the right stick itself.
+                if abs_range(&file, ABS_RX as u32).is_some() {
+                    for (t, axis) in state.trigger.iter_mut().zip([ABS_Z, ABS_RZ]) {
+                        t.1 = abs_range(&file, axis as u32).map_or(0, |(_, max)| max);
+                    }
+                }
+                state.swap_xy = names_xy_by_letter(&entry.path());
                 self.devs.push(Dev { path, file, state });
             }
         }
@@ -191,6 +221,15 @@ mod imp {
             });
             B(self.devs.iter().fold(0, |b, d| b | d.state.buttons()))
         }
+    }
+
+    /// Linux has one code for "X" and "north" and one for "Y" and "west".
+    /// The Xbox drivers mean the letters, so there X, the left button, says
+    /// north; other drivers mean the positions.
+    fn names_xy_by_letter(sys: &Path) -> bool {
+        let vendor = std::fs::read_to_string(sys.join("device/id/vendor")).unwrap_or_default();
+        let driver = std::fs::read_link(sys.join("device/device/driver")).unwrap_or_default();
+        vendor.trim() == "045e" || driver.file_name().is_some_and(|n| n == "xpad")
     }
 
     /// Whether `/sys/class/input/eventN` reports BTN_SOUTH (BTN_GAMEPAD).
@@ -288,6 +327,8 @@ mod imp {
                 *connected = ok;
                 if ok {
                     out |= from_xinput(s.buttons, s.lx, s.ly);
+                    out |= if s.left_trigger > 127 { B::LT } else { 0 };
+                    out |= if s.right_trigger > 127 { B::RT } else { 0 };
                 }
             }
             B(out)
@@ -379,5 +420,26 @@ mod tests {
         s.apply(1, 0x130, 0);
         s.apply(3, 0x11, 0);
         assert_eq!(s.buttons(), 0);
+        // Triggers, digital and analogue; without a range Z is a stick.
+        s.apply(1, 0x138, 1);
+        s.apply(3, 5, 255);
+        assert_eq!(s.buttons(), PadButtons::LT);
+        let mut s = imp::State::with_triggers(255);
+        s.apply(3, 5, 200);
+        assert_eq!(s.buttons(), PadButtons::RT);
+        s.apply(3, 5, 20);
+        assert_eq!(s.buttons(), 0);
+    }
+
+    /// X on an Xbox pad is the left button, whatever its code is called.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xbox_pads_keep_x_on_the_left() {
+        for (swap_xy, want) in [(false, PadButtons::NORTH), (true, PadButtons::WEST)] {
+            let mut s = imp::State::default();
+            s.swap_xy = swap_xy;
+            s.apply(1, 0x133, 1);
+            assert_eq!(s.buttons(), want);
+        }
     }
 }

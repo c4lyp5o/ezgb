@@ -1,8 +1,8 @@
 //! Host output surface for the UI.
 //!
 //! `Framebuffer` is the flat `0x00RRGGBB` surface the UI is drawn into and the
-//! window is blitted from. The NES PPU renders into `frame_rgb` (RGB8 bytes);
-//! `from_rgb8` converts one into this surface for the window and for PNG.
+//! window is blitted from. The game's own picture is drawn into it by
+//! [`crate::ui::draw::picture`].
 
 pub type Rgb = u32;
 
@@ -85,37 +85,5 @@ impl Framebuffer {
     #[inline]
     pub fn pixels_mut(&mut self) -> &mut [Rgb] {
         &mut self.pixels
-    }
-
-    /// The PPU's RGB8 frame converted to this surface (used by the UI).
-    pub fn from_rgb8(rgb8: &[u8], width: usize, height: usize) -> Self {
-        assert_eq!(
-            rgb8.len(),
-            width * height * 3,
-            "rgb8 buffer is {} bytes, expected {}",
-            rgb8.len(),
-            width * height * 3
-        );
-        let mut fb = Framebuffer::new(width, height);
-        for (i, px) in fb.pixels.iter_mut().enumerate() {
-            let r = rgb8[i * 3] as u32;
-            let g = rgb8[i * 3 + 1] as u32;
-            let b = rgb8[i * 3 + 2] as u32;
-            *px = (r << 16) | (g << 8) | b;
-        }
-        fb
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn from_rgb8_packs_the_pixels() {
-        let rgb8 = [0x11, 0x22, 0x33, 0xff, 0x00, 0x7f];
-        let fb = Framebuffer::from_rgb8(&rgb8, 2, 1);
-        assert_eq!(fb.pixel(0, 0), 0x112233);
-        assert_eq!(fb.pixel(1, 0), 0xff007f);
     }
 }

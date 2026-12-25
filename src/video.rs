@@ -1,4 +1,4 @@
-//! Picture filters: upscale the 256x240 NES picture for display.
+//! Picture filters: upscale the 160x144 or 240x160 picture for display.
 //!
 //! Every filter takes `0x00RRGGBB` pixels and an integer scale factor and
 //! produces an image `factor` times larger in each direction. They run on the
@@ -160,13 +160,6 @@ fn par_rows(out: &mut [u32], width: usize, f: impl Fn(usize, &mut [u32]) + Sync)
             });
         }
     });
-}
-
-/// Pack RGB8 bytes into `0x00RRGGBB` pixels in `out`.
-pub fn pack_rgb8(rgb8: &[u8], out: &mut [u32]) {
-    for (d, p) in out.iter_mut().zip(rgb8.as_chunks::<3>().0) {
-        *d = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
-    }
 }
 
 #[inline]
@@ -558,7 +551,7 @@ fn rcas(src: &[u32], w: usize, h: usize, stops: f32, out: &mut [u32]) {
 /// Entries in the linear-to-display table.
 const ENCODE_STEPS: usize = 4096;
 
-/// Composite samples per NES pixel, and per colour subcarrier cycle: the
+/// Composite samples per pixel, and per colour subcarrier cycle: the
 /// PPU's dot is 4 master clocks and the subcarrier 6, sampled at twice
 /// the master clock.
 const NTSC_PER_PIXEL: usize = 8;
@@ -571,7 +564,7 @@ const NTSC_LINE_SHIFT: usize = 2728 % NTSC_PER_CYCLE;
 /// chroma subcarrier, decoded again the way a TV does (luma averaged
 /// over one subcarrier cycle, chroma over two). Flat areas come back as
 /// they went in; edges soften, colours bleed, and fine detail picks up
-/// the cross-colour fringes the NES's artists drew for.
+/// the cross-colour fringes the artists of the time drew for.
 fn ntsc(src: &[u32], w: usize, h: usize, factor: usize, out: &mut [u32]) {
     // Chroma is averaged over this many samples (three cycles), luma over
     // one cycle.
@@ -845,26 +838,14 @@ mod bench {
     #[test]
     #[ignore]
     fn filter_timings() {
-        // EZNES_BENCH_PNG: a 256x240 RGB screenshot (e.g. from --dump).
-        let src: Vec<u32> = match std::env::var("EZNES_BENCH_PNG") {
-            Ok(path) => {
-                let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
-                let mut reader = dec.read_info().unwrap();
-                let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-                reader.next_frame(&mut buf).unwrap();
-                let mut px = vec![0; buf.len() / 3];
-                pack_rgb8(&buf, &mut px);
-                px
-            }
-            Err(_) => (0..256 * 240u32).map(|i| i.wrapping_mul(2654435761) >> 8 & 0xe0e0e0).collect(),
-        };
+        let src: Vec<u32> = (0..240 * 160u32).map(|i| i.wrapping_mul(2654435761) >> 8 & 0xe0e0e0).collect();
         for filter in Filter::ALL {
             for factor in [2, 4] {
                 let mut s = Scaler::new(filter);
                 let mut best = f64::MAX;
                 for _ in 0..20 {
                     let t = std::time::Instant::now();
-                    s.run(&src, 256, 240, factor);
+                    s.run(&src, 240, 160, factor);
                     best = best.min(t.elapsed().as_secs_f64() * 1000.0);
                 }
                 println!("{:>8} x{factor}: {best:6.2} ms", filter.name());
@@ -873,7 +854,7 @@ mod bench {
                     let mut best = f64::MAX;
                     for _ in 0..20 {
                         let t = std::time::Instant::now();
-                        easu(&src, 256, 240, factor, &mut tmp);
+                        easu(&src, 240, 160, factor, &mut tmp);
                         best = best.min(t.elapsed().as_secs_f64() * 1000.0);
                     }
                     let edges = tmp.len();

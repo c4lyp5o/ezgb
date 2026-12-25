@@ -6,3 +6,5 @@
 *.gba
 *.state
 /screens
+*.sav
+*.zip

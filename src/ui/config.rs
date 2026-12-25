@@ -1,16 +1,27 @@
-//! UI settings in `ui.conf` in [`dir`], plain `key=value` lines. Unknown
-//! keys are ignored; a missing or broken file gives the defaults.
+//! UI settings for the launcher, in `ui.conf` in [`dir`]: plain `key=value`
+//! lines (one `recent` line per game, newest first). Unknown keys
+//! are kept as they are; a missing file gives the defaults, and a file that
+//! exists but cannot be read is never overwritten. Saves, save states,
+//! screenshots and cheat lists are in folders beside it.
 
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use crate::video::Filter;
+
+/// How many recent games are remembered.
+pub const RECENT: usize = 5;
+
+/// The caps the pause menu cycles through, in order.
+pub const FPS_CAPS: [u32; 5] = [60, 120, 240, 0, 30];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    pub rom: Option<PathBuf>,
     /// Where the file browser starts.
     pub last_dir: Option<PathBuf>,
-    /// Window scale: 2, 2, 4 or 8.
+    /// Games loaded lately, newest first (at most [`RECENT`]).
+    pub recent: Vec<PathBuf>,
+    /// Window scale: 1, 2, 4 or 8.
     pub scale: u32,
     /// Show the status bar while running.
     pub status: bool,
@@ -19,82 +30,78 @@ pub struct Config {
     /// 0 is no cap.
     pub fps_cap: u32,
     /// How the picture is upscaled.
-    pub filter: crate::video::Filter,
-    /// Games booted lately, newest first (at most [`RECENT`]).
-    pub recent: Vec<PathBuf>,
-}
-
-/// How many recent games are remembered.
-pub const RECENT: usize = 5;
-
-/// The caps the pause menu cycles through, in order.
-pub const FPS_CAPS: [u32; 5] = [60, 120, 240, 0, 30];
-
-impl Config {
-    /// The cap as frames per second for [`crate::pace::Pacer`] (0 = none).
-    pub fn fps(&self) -> f64 {
-        match self.fps_cap {
-            60 => crate::pace::GB_FPS,
-            n => n as f64,
-        }
-    }
-
-    pub fn next_fps_cap(&self) -> u32 {
-        let i = FPS_CAPS.iter().position(|&c| c == self.fps_cap).unwrap_or(0);
-        FPS_CAPS[(i + 1) % FPS_CAPS.len()]
-    }
+    pub filter: Filter,
+    /// Lines this version does not understand, kept verbatim for the next save.
+    keep: Vec<String>,
+    /// False when the file exists but could not be read: saving then refuses
+    /// rather than replace a file it never understood.
+    read_ok: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            rom: None,
             last_dir: None,
+            recent: Vec::new(),
             scale: 2,
             status: true,
             sound: true,
             fps_cap: 60,
-            filter: crate::video::Filter::Nearest,
-            recent: Vec::new(),
+            filter: Filter::Nearest,
+            keep: Vec::new(),
+            read_ok: true,
         }
     }
 }
 
-/// Where settings, saved states, screenshots and recordings live:
-/// `%LOCALAPPDATA%\ezgb` on Windows (states are too big to roam),
-/// `$XDG_CONFIG_HOME/ezgb` or `~/.config/ezgb` elsewhere.
+/// Where `ui.conf`, saves, states, screenshots and cheat lists live: `%LOCALAPPDATA%\ezgb` on Windows (falling back to
+/// `%USERPROFILE%\AppData\Local\ezgb`), `$XDG_CONFIG_HOME/ezgb` or
+/// `~/.config/ezgb` elsewhere, and `./ezgb` when nothing is set.
 pub fn dir() -> PathBuf {
     dir_from(cfg!(windows), |name| std::env::var_os(name))
 }
 
 fn dir_from(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     // An empty variable counts as unset (XDG base directory rules).
-    let path = |name| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let path = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let base = if windows {
-        path("LOCALAPPDATA").or_else(|| Some(path("USERPROFILE")?.join("AppData/Local")))
+        path("LOCALAPPDATA").or_else(|| Some(path("USERPROFILE")?.join("AppData").join("Local")))
     } else {
         path("XDG_CONFIG_HOME").or_else(|| Some(path("HOME")?.join(".config")))
     };
     base.unwrap_or_else(|| PathBuf::from(".")).join("ezgb")
 }
 
-/// Write a file, and its directory if need be, so that a crash or a full
-/// disk part-way leaves the old one whole: the new bytes go beside it and
-/// take its name once they are on the disk.
-pub fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+/// Write a file, making its folder if need be, so that a crash or a full disk
+/// part-way leaves the old file whole: the new bytes go beside it under a
+/// temporary name and take its name only once they are on the disk.
+pub fn write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
     }
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let r = std::fs::File::create(&part)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&part, path));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&part);
+    for i in 0u64.. {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".tmp-{}-{i}", std::process::id()));
+        let temp = PathBuf::from(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(mut f) => {
+                let result = f
+                    .write_all(data)
+                    .and_then(|_| f.sync_all())
+                    .and_then(|_| std::fs::rename(&temp, path));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&temp);
+                }
+                return result;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    r
+    unreachable!()
 }
 
 impl Config {
@@ -107,30 +114,22 @@ impl Config {
             let (k, v) = (k.trim(), v.trim());
             let path = || (!v.is_empty()).then(|| PathBuf::from(v));
             match k {
-                "rom" => c.rom = path(),
                 "last_dir" => c.last_dir = path(),
+                // The last game played, in older files.
+                "rom" => c.recent.extend(path().filter(|p| !c.recent.contains(p))),
                 "scale" => {
-                    if let Ok(s) = v.parse::<u32>()
-                        && matches!(s, 1 | 2 | 4 | 8)
-                    {
+                    if let Ok(s @ (1 | 2 | 4 | 8)) = v.parse() {
                         c.scale = s;
                     }
                 }
                 "status" => c.status = v != "0",
                 "sound" => c.sound = v != "0",
-                // Older files stored an on/off switch: 1 = real time.
                 "frame_cap" => {
-                    c.fps_cap = match v.parse::<u32>() {
-                        Ok(1) => 60,
-                        Ok(n) if FPS_CAPS.contains(&n) => n,
-                        _ => c.fps_cap,
+                    if let Some(n) = v.parse().ok().filter(|n| FPS_CAPS.contains(n)) {
+                        c.fps_cap = n;
                     }
                 }
-                "filter" => {
-                    if let Some(f) = crate::video::Filter::from_name(v) {
-                        c.filter = f;
-                    }
-                }
+                "filter" => c.filter = Filter::from_name(v).unwrap_or(c.filter),
                 "recent" => {
                     if let Some(p) = path()
                         && c.recent.len() < RECENT
@@ -139,23 +138,21 @@ impl Config {
                         c.recent.push(p);
                     }
                 }
-                _ => {}
+                // A key from a newer version or a hand edit: keep it for the next save.
+                _ => c.keep.push(line.to_string()),
             }
         }
         c
     }
 
     pub fn serialize(&self) -> String {
-        let p = |o: &Option<PathBuf>| {
-            o.as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        };
+        let dir = self
+            .last_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         let mut text = format!(
-            "# ezgb UI settings\nrom={}\nlast_dir={}\nscale={}\nstatus={}\n\
-             sound={}\nframe_cap={}\nfilter={}\n",
-            p(&self.rom),
-            p(&self.last_dir),
+            "# ezgb UI settings\nlast_dir={dir}\nscale={}\nstatus={}\nsound={}\nframe_cap={}\nfilter={}\n",
             self.scale,
             u8::from(self.status),
             u8::from(self.sound),
@@ -165,23 +162,55 @@ impl Config {
         for r in &self.recent {
             text.push_str(&format!("recent={}\n", r.display()));
         }
+        for line in &self.keep {
+            text.push_str(line);
+            text.push('\n');
+        }
         text
     }
 
-    /// Put `rom` at the front of the recent list.
+    /// The cap as frames per second for [`crate::pace::Pacer`] (0 = none).
+    pub fn fps(&self) -> f64 {
+        match self.fps_cap {
+            60 => crate::pace::GB_FPS,
+            n => n as f64,
+        }
+    }
+
+    pub fn next_fps_cap(&self) -> u32 {
+        let i = FPS_CAPS.iter().position(|&c| c == self.fps_cap).unwrap_or(0);
+        FPS_CAPS[(i + 1) % FPS_CAPS.len()]
+    }
+
+    /// Put `rom` at the front of the recent list, once, and keep at most
+    /// [`RECENT`] entries.
     pub fn remember(&mut self, rom: &Path) {
         self.recent.retain(|r| r != rom);
         self.recent.insert(0, rom.to_path_buf());
         self.recent.truncate(RECENT);
     }
 
+    /// False when the existing settings file could not be read, so saving
+    /// will refuse to replace it.
+    pub fn read_ok(&self) -> bool {
+        self.read_ok
+    }
+
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .map(|t| Self::parse(&t))
-            .unwrap_or_default()
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => Self { read_ok: false, ..Self::default() },
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if !self.read_ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cannot read the existing settings file, leaving it alone",
+            ));
+        }
         write_file(path, self.serialize().as_bytes())
     }
 
@@ -198,13 +227,17 @@ impl Config {
 mod tests {
     use super::*;
 
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ezgb-config-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn the_directory_follows_the_system() {
         let env = |set: &'static [(&str, &str)]| {
-            move |name: &str| {
-                let v = set.iter().find(|(n, _)| *n == name);
-                v.map(|(_, v)| OsString::from(v))
-            }
+            move |name: &str| set.iter().find(|(n, _)| *n == name).map(|(_, v)| OsString::from(v))
         };
         let all = env(&[
             ("HOME", "/h"),
@@ -214,64 +247,55 @@ mod tests {
         ]);
         assert_eq!(dir_from(true, all), Path::new("/l/ezgb"));
         assert_eq!(dir_from(false, all), Path::new("/x/ezgb"));
-        let few = env(&[
-            ("HOME", "/h"),
-            ("XDG_CONFIG_HOME", ""),
-            ("USERPROFILE", "/u"),
-        ]);
+        let few = env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", ""), ("USERPROFILE", "/u")]);
         assert_eq!(dir_from(true, few), Path::new("/u/AppData/Local/ezgb"));
         assert_eq!(dir_from(false, few), Path::new("/h/.config/ezgb"));
         assert_eq!(dir_from(true, env(&[])), Path::new("./ezgb"));
+        assert_eq!(dir_from(false, env(&[])), Path::new("./ezgb"));
     }
 
     #[test]
     fn a_failed_write_keeps_the_old_file() {
-        let root = std::env::temp_dir().join(format!("ezgb-write-{}", std::process::id()));
-        let file = root.join("deep/a.state");
+        let root = temp("write");
+        let file = root.join("deep/ui.conf");
         write_file(&file, b"old").unwrap();
         write_file(&file, b"new").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
-        let names = || std::fs::read_dir(root.join("deep")).unwrap().count();
-        assert_eq!(names(), 1, "nothing left beside it");
-        // The new bytes cannot be written: their place is taken.
-        std::fs::create_dir(root.join("deep/a.state.part")).unwrap();
-        assert!(write_file(&file, b"lost").is_err());
-        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(root.join("deep")).unwrap().count(), 1, "no temp file left");
+        // A folder in the way cannot be replaced by the rename; the old
+        // bytes stay put and the temp file is cleaned up.
+        let blocked = root.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), b"x").unwrap();
+        assert!(write_file(&blocked, b"lost").is_err());
+        assert_eq!(std::fs::read(blocked.join("keep")).unwrap(), b"x");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn round_trips_and_ignores_junk() {
+    fn round_trips_keeps_unknown_keys_and_ignores_junk() {
         let c = Config {
-            rom: Some("/g/game.nes".into()),
-            last_dir: None,
-            scale: 2,
+            last_dir: Some("/g/roms".into()),
+            recent: vec!["/g/a.gb".into(), "/g/b.gb".into()],
+            scale: 4,
             status: false,
             sound: false,
             fps_cap: 0,
-            filter: crate::video::Filter::Fsr,
-            recent: vec!["/g/game.nes".into(), "/g/other.nes".into()],
+            filter: Filter::Crt,
+            ..Config::default()
         };
         assert_eq!(Config::parse(&c.serialize()), c);
-        let d = Config::parse("scale=3\nnonsense\nfoo=bar\nstatus=1");
-        assert_eq!(d.scale, 2, "only 1, 2, 4 and 8 are valid scales; the default is 2");
-        assert!(d.status && d.sound && d.fps_cap == 60);
-    }
-
-    #[test]
-    fn frame_cap_reads_old_switches_and_new_rates() {
-        assert_eq!(Config::parse("frame_cap=1").fps_cap, 60);
-        assert_eq!(Config::parse("frame_cap=0").fps_cap, 0);
-        assert_eq!(Config::parse("frame_cap=240").fps_cap, 240);
-        assert_eq!(Config::parse("frame_cap=77").fps_cap, 60, "unknown rates keep the default");
-        let mut c = Config::default();
-        let mut seen = vec![];
-        for _ in 0..FPS_CAPS.len() {
-            seen.push(c.fps_cap);
-            c.fps_cap = c.next_fps_cap();
-        }
-        assert_eq!(seen, FPS_CAPS);
-        assert_eq!(c.fps_cap, 60);
+        let d = Config::parse(
+            "scale=3\nframe_cap=77\nfilter=hq9x\nnonsense\nlast_dir=\nrecent=/g/a.gb\nrecent=/g/a.gb\nrecent=\nfuture=1\n",
+        );
+        assert_eq!(d.last_dir, None, "an empty value is unset");
+        assert_eq!((d.scale, d.fps_cap, d.filter), (2, 60, Filter::Nearest), "bad values are ignored");
+        assert_eq!(d.recent, vec![PathBuf::from("/g/a.gb")], "no duplicates");
+        let text = d.serialize();
+        assert!(text.contains("future=1\n"), "unknown keys kept");
+        let again = Config::parse(&text);
+        assert_eq!(again.serialize(), text, "a second save changes nothing");
     }
 
     #[test]
@@ -283,14 +307,30 @@ mod tests {
         let names: Vec<_> = c.recent.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["f", "e", "d", "a", "c"]);
         assert_eq!(Config::parse(&c.serialize()).recent, c.recent);
+        // Past the limit on disk, only the first RECENT lines count.
+        let many: String = (0..RECENT + 2).map(|i| format!("recent=/g/{i}.gb\n")).collect();
+        assert_eq!(Config::parse(&many).recent.len(), RECENT);
     }
 
     #[test]
-    fn filter_round_trips_and_ignores_unknown_names() {
-        use crate::video::Filter;
-        assert_eq!(Config::parse("filter=xbr").filter, Filter::Xbr);
-        assert_eq!(Config::parse("filter=hq9x").filter, Filter::Nearest);
-        let c = Config { filter: Filter::Crt, ..Config::default() };
-        assert_eq!(Config::parse(&c.serialize()).filter, Filter::Crt);
+    fn missing_file_gives_defaults_and_unreadable_one_is_left_alone() {
+        let root = temp("load");
+        let file = root.join("sub/ui.conf");
+        let c = Config::load_from(&file);
+        assert_eq!(c, Config::default());
+        // Saving creates the folder and the file.
+        let mut c = c;
+        c.remember(Path::new("/g/a.gb"));
+        c.save_to(&file).unwrap();
+        assert_eq!(Config::load_from(&file).recent, vec![PathBuf::from("/g/a.gb")]);
+        // A file that is not text is not ours to replace.
+        let bad = root.join("bad.conf");
+        std::fs::write(&bad, [0xff, 0xfe, 0x00, b'x']).unwrap();
+        let mut c = Config::load_from(&bad);
+        assert_eq!(c, Config { read_ok: false, ..Config::default() });
+        c.remember(Path::new("/g/b.gb"));
+        assert!(c.save_to(&bad).is_err());
+        assert_eq!(std::fs::read(&bad).unwrap(), [0xff, 0xfe, 0x00, b'x']);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

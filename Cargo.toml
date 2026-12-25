@@ -2,7 +2,7 @@
 name = "ezgb"
 version = "1.0.0"
 edition = "2024"
-description = "A Game Boy and Game Boy Color emulator written from scratch: one binary, fast on slow hardware, with picture filters, save states and its own UI."
+description = "A Game Boy, Game Boy Color and Game Boy Advance emulator written from scratch: one binary, fast on slow hardware, with picture filters, save states and its own UI."
 license = "MIT"
 publish = false
 

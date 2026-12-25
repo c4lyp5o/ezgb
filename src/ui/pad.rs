@@ -1,11 +1,11 @@
-//! The Game Boy pad as the keyboard and gamepads see it.
+//! The console's buttons as the keyboard and gamepads see them.
 //!
-//! Keys: arrows = D-pad, Z = B, X = A, Enter = Start, Backspace = Select.
-//! Gamepads are read as an Xbox-layout [`PadButtons`] and mapped by
-//! position: the bottom and left face buttons are B, the right and top A.
-//! Bits are the Game Boy button mask from [`crate::machine::button`].
+//! Gamepads are read as an Xbox-layout [`PadButtons`] and mapped by position:
+//! the bottom and left face buttons are B, the right and top A. Bits are
+//! [`crate::gba::key`]'s for both consoles, see [`Pad`].
 
-use crate::machine::button;
+use crate::console::Pad;
+use crate::gba::key;
 use crate::ui::widgets::UiKey;
 
 /// A gamepad's state in the standard (Xbox) layout, whatever the backend.
@@ -24,25 +24,30 @@ impl PadButtons {
     pub const NORTH: u16 = 1 << 7;
     pub const BACK: u16 = 1 << 8;
     pub const START: u16 = 1 << 9;
-    /// Shoulder buttons: rewind (held) and fast-forward (held).
+    /// Shoulder buttons: the Game Boy Advance's L and R.
     pub const LB: u16 = 1 << 10;
     pub const RB: u16 = 1 << 11;
+    /// Triggers: rewind (held) and fast-forward (held).
+    pub const LT: u16 = 1 << 12;
+    pub const RT: u16 = 1 << 13;
 
     pub fn has(self, bits: u16) -> bool {
         self.0 & bits != 0
     }
 
-    /// The Game Boy button mask.
-    pub fn gb(self) -> u8 {
+    /// The console's buttons.
+    pub fn game(self) -> Pad {
         let map = [
-            (Self::UP, button::UP),
-            (Self::DOWN, button::DOWN),
-            (Self::LEFT, button::LEFT),
-            (Self::RIGHT, button::RIGHT),
-            (Self::SOUTH | Self::WEST, button::B),
-            (Self::EAST | Self::NORTH, button::A),
-            (Self::BACK, button::SELECT),
-            (Self::START, button::START),
+            (Self::UP, key::UP),
+            (Self::DOWN, key::DOWN),
+            (Self::LEFT, key::LEFT),
+            (Self::RIGHT, key::RIGHT),
+            (Self::SOUTH | Self::WEST, key::B),
+            (Self::EAST | Self::NORTH, key::A),
+            (Self::LB, key::L),
+            (Self::RB, key::R),
+            (Self::BACK, key::SELECT),
+            (Self::START, key::START),
         ];
         map.iter().filter(|(p, _)| self.has(*p)).fold(0, |b, (_, n)| b | n)
     }
@@ -74,13 +79,13 @@ impl PadButtons {
     }
 }
 
-/// Keyboard layout as (button bit, label) for the Controls screen.
-pub const KEYS: &[(u8, &str)] = &[
-    (button::UP, "Arrows    D-pad"),
-    (button::A, "X         A"),
-    (button::B, "Z         B"),
-    (button::START, "Enter     Start"),
-    (button::SELECT, "Backspace Select"),
+/// Keyboard layout as (button bits, label) for the Controls screen.
+pub const KEYS: &[(Pad, &str)] = &[
+    (key::UP | key::DOWN | key::LEFT | key::RIGHT, "Arrows    D-pad"),
+    (key::B | key::A, "Z / X     B / A"),
+    (key::L | key::R, "Q / W     L / R (Game Boy Advance)"),
+    (key::START, "Enter     Start"),
+    (key::SELECT, "R Shift   Select (or Backspace)"),
 ];
 
 /// Front-end hotkeys, for the Controls screen.
@@ -92,7 +97,7 @@ pub const HOTKEYS: &[&str] = &[
     "F2        Next filter",
     "F12       Screenshot",
     "Esc / P   Pause menu",
-    "Pad: Back+Start menu, LB/RB rewind/fast",
+    "Pad: Back+Start menu, LT/RT rewind/fast",
 ];
 
 #[cfg(test)]
@@ -102,8 +107,10 @@ mod tests {
     #[test]
     fn gamepad_maps_by_position() {
         let p = PadButtons(PadButtons::SOUTH | PadButtons::EAST | PadButtons::UP);
-        assert_eq!(p.gb(), button::A | button::B | button::UP);
-        assert_eq!(PadButtons(PadButtons::BACK).gb(), button::SELECT);
+        assert_eq!(p.game(), key::B | key::A | key::UP);
+        assert_eq!(PadButtons(PadButtons::WEST | PadButtons::LB).game(), key::B | key::L);
+        assert_eq!(PadButtons(PadButtons::LT | PadButtons::RT).game(), 0, "not game buttons");
+        assert_eq!(PadButtons(0x0fff).game(), 0x03ff, "every button is reachable");
     }
 
     #[test]
@@ -119,12 +126,12 @@ mod tests {
     }
 
     #[test]
-    fn every_button_has_one_bit_and_one_label() {
-        let mut seen = 0u8;
-        for &(bit, _) in KEYS {
-            assert_eq!(bit.count_ones(), 1);
-            assert_eq!(seen & bit, 0, "duplicate bit {bit:#x}");
-            seen |= bit;
+    fn every_button_is_on_the_controls_screen_once() {
+        let mut seen = 0;
+        for &(bits, _) in KEYS {
+            assert_eq!(seen & bits, 0, "duplicate {bits:#x}");
+            seen |= bits;
         }
+        assert_eq!(seen, 0x03ff);
     }
 }

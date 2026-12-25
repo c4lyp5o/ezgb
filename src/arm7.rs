@@ -9,6 +9,8 @@
 //! state; the field is bumped by the instruction size before the instruction
 //! executes. Branching writes `r[15]` directly.
 
+use crate::state::{Reader, Writer};
+
 pub const N: u32 = 1 << 31;
 pub const Z: u32 = 1 << 30;
 pub const C: u32 = 1 << 29;
@@ -41,6 +43,21 @@ pub trait ArmBus {
     fn fetch32(&mut self, addr: u32) -> u32 {
         self.read32(addr)
     }
+    /// The word after the last one read or written, in a block transfer.
+    #[inline(always)]
+    fn read32_next(&mut self, addr: u32) -> u32 {
+        self.read32(addr)
+    }
+    #[inline(always)]
+    fn write32_next(&mut self, addr: u32, value: u32) {
+        self.write32(addr, value);
+    }
+    /// The CPU goes on at `addr`: the next fetch does not follow the last.
+    #[inline(always)]
+    fn jump(&mut self, _addr: u32) {}
+    /// The CPU works for `cycles` without the bus.
+    #[inline(always)]
+    fn idle(&mut self, _cycles: u32) {}
     /// Software interrupt (BIOS SWI) hook. `comment` is the SWI immediate
     /// (24-bit for ARM, 8-bit for Thumb). Return true if the call was
     /// emulated (HLE) and execution just continues; false to take the
@@ -67,8 +84,6 @@ pub struct Arm7 {
     pub r_user: [u32; 2],
     /// SPSRs in the order fiq, svc, abt, irq, und.
     pub spsr: [u32; 5],
-    /// Set when the next fetch should be the reset vector; not used by the core.
-    pub halted: bool,
     /// The ARM7TDMI's two-entry prefetch queue: `pipe[0]` is the instruction
     /// about to execute, `pipe[1]` the one after it, and `pipe_addr` is the
     /// bus address the next fetch will read. `pipe_thumb` records the state
@@ -78,6 +93,32 @@ pub struct Arm7 {
     pub pipe_valid: bool,
     pub pipe_thumb: bool,
 }
+
+/// For each condition, a bit per NZCV value: whether it holds.
+static CONDITIONS: [u16; 16] = {
+    let mut table = [0; 16];
+    let mut i = 0;
+    while i < 256 {
+        let (cond, f) = (i / 16, i % 16);
+        let (n, z, c, v) = (f & 8 != 0, f & 4 != 0, f & 2 != 0, f & 1 != 0);
+        let holds = match cond / 2 {
+            0 => z,
+            1 => c,
+            2 => n,
+            3 => v,
+            4 => c && !z,
+            5 => n == v,
+            6 => !z && n == v,
+            // "Always", and "never" (unpredictable on the ARM7TDMI).
+            _ => true,
+        };
+        if holds != (cond % 2 == 1) {
+            table[cond] |= 1 << f;
+        }
+        i += 1;
+    }
+    table
+};
 
 impl Default for Arm7 {
     fn default() -> Self {
@@ -97,7 +138,6 @@ impl Arm7 {
             r_und: [0; 2],
             r_user: [0; 2],
             spsr: [0; 5],
-            halted: false,
             pipe: [0; 2],
             pipe_addr: 0,
             pipe_valid: false,
@@ -153,38 +193,33 @@ impl Arm7 {
 
     /// Fetch the next instruction through the two-entry prefetch queue.
     /// `r[15]` is the address of the instruction being executed (the caller
-    /// bumps it by the instruction size before executing). A branch or a CPSR
-    /// write clears `pipe_valid`, so the next fetch refills from the new PC.
-    fn prefetch(&mut self, bus: &mut impl ArmBus) -> u32 {
-        let thumb = self.thumb();
+    /// bumps it by the instruction size before executing). A branch clears
+    /// `pipe_valid`, so the next fetch refills from the new PC.
+    #[inline(always)]
+    fn prefetch(&mut self, bus: &mut impl ArmBus, thumb: bool) -> u32 {
         if !self.pipe_valid || self.pipe_thumb != thumb {
             self.fill_pipe(bus, thumb);
         }
         let instr = self.pipe[0];
         self.pipe[0] = self.pipe[1];
-        self.pipe[1] = if thumb {
-            bus.fetch16(self.pipe_addr) as u32
-        } else {
-            bus.fetch32(self.pipe_addr)
-        };
-        self.pipe_addr = self.pipe_addr.wrapping_add(if thumb { 2 } else { 4 });
+        let at = self.pipe_addr;
+        self.pipe[1] = if thumb { u32::from(bus.fetch16(at)) } else { bus.fetch32(at) };
+        self.pipe_addr = at.wrapping_add(if thumb { 2 } else { 4 });
         instr
     }
 
     /// Fill both queue slots from `r[15]` in the given state.
+    #[inline]
     fn fill_pipe(&mut self, bus: &mut impl ArmBus, thumb: bool) {
         self.pipe_thumb = thumb;
         self.pipe_valid = true;
-        let base = self.r[15];
+        let b = self.r[15] & if thumb { !1 } else { !3 };
+        bus.jump(b);
         if thumb {
-            let b = base & !1;
-            self.pipe[0] = bus.fetch16(b) as u32;
-            self.pipe[1] = bus.fetch16(b.wrapping_add(2)) as u32;
+            self.pipe = [u32::from(bus.fetch16(b)), u32::from(bus.fetch16(b.wrapping_add(2)))];
             self.pipe_addr = b.wrapping_add(4);
         } else {
-            let b = base & !3;
-            self.pipe[0] = bus.fetch32(b);
-            self.pipe[1] = bus.fetch32(b.wrapping_add(4));
+            self.pipe = [bus.fetch32(b), bus.fetch32(b.wrapping_add(4))];
             self.pipe_addr = b.wrapping_add(8);
         }
     }
@@ -205,18 +240,7 @@ impl Arm7 {
 
     #[inline]
     fn set_nz(&mut self, v: u32) {
-        self.set_flag(N, v & N != 0);
-        self.set_flag(Z, v == 0);
-    }
-
-    #[inline]
-    fn set_c(&mut self, c: bool) {
-        self.set_flag(C, c);
-    }
-
-    #[inline]
-    fn set_v(&mut self, v: bool) {
-        self.set_flag(V, v);
+        self.cpsr = self.cpsr & 0x3fff_ffff | v & N | u32::from(v == 0) << 30;
     }
 
     /// Snapshot the registers the way the ARM7TDMI test vectors present
@@ -259,6 +283,33 @@ impl Arm7 {
             r[14] = self.r_user[1];
         }
         (r, banked)
+    }
+
+    // ---- save states -----------------------------------------------------
+
+    pub fn save(&self, w: &mut Writer) {
+        w.u32(self.cpsr);
+        w.u32s(&self.r);
+        w.u32s(&self.r_fiq);
+        for pair in [self.r_svc, self.r_abt, self.r_irq, self.r_und, self.r_user, self.pipe] {
+            w.u32s(&pair);
+        }
+        w.u32s(&self.spsr);
+        w.u32(self.pipe_addr);
+        w.bool(self.pipe_valid);
+        w.bool(self.pipe_thumb);
+    }
+
+    pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
+        self.cpsr = r.u32()?;
+        let banks = [&mut self.r_svc, &mut self.r_abt, &mut self.r_irq, &mut self.r_und, &mut self.r_user, &mut self.pipe];
+        for v in self.r.iter_mut().chain(&mut self.r_fiq).chain(banks.into_iter().flatten()).chain(&mut self.spsr) {
+            *v = r.u32()?;
+        }
+        self.pipe_addr = r.u32()?;
+        self.pipe_valid = r.bool()?;
+        self.pipe_thumb = r.bool()?;
+        Ok(())
     }
 
     // ---- mode switching and banking ------------------------------------
@@ -411,7 +462,6 @@ impl Arm7 {
     /// pointer (architectural value minus the 8/4 state bias), so when T flips
     /// we shift the stored pointer by 4 to keep the architectural value fixed.
     pub fn write_cpsr(&mut self, v: u32) {
-        self.pipe_valid = false;
         let old_thumb = self.thumb();
         let new_thumb = v & T != 0;
         let old = self.mode();
@@ -421,6 +471,7 @@ impl Arm7 {
         }
         self.cpsr = v;
         if new_thumb != old_thumb {
+            self.pipe_valid = false;
             if new_thumb {
                 self.r[15] = self.r[15].wrapping_add(4);
             } else {
@@ -431,27 +482,32 @@ impl Arm7 {
 
     // ---- flags arithmetic ------------------------------------------------
 
-    fn add_flags(&mut self, a: u32, b: u32, carry_in: u32) -> u32 {
-        let sum = a as u64 + b as u64 + carry_in as u64;
-        let res = sum as u32;
-        self.set_nz(res);
-        self.set_c(sum > 0xffff_ffff);
-        self.set_v(((a ^ res) & (b ^ res) & N) != 0);
+    #[inline(always)]
+    fn set_nzcv(&mut self, (res, c, v): (u32, bool, bool)) -> u32 {
+        let z = u32::from(res == 0) << 30;
+        self.cpsr = self.cpsr & 0x0fff_ffff | res & N | z | u32::from(c) << 29 | u32::from(v) << 28;
         res
     }
 
+    #[inline(always)]
+    fn set_nzc(&mut self, res: u32, c: bool) {
+        let z = u32::from(res == 0) << 30;
+        self.cpsr = self.cpsr & 0x1fff_ffff | res & N | z | u32::from(c) << 29;
+    }
+
+    #[inline(always)]
+    fn add_flags(&mut self, a: u32, b: u32, carry_in: u32) -> u32 {
+        self.set_nzcv(Self::add_raw(a, b, carry_in))
+    }
+
+    #[inline(always)]
     fn sub_flags(&mut self, a: u32, b: u32, carry_in: u32) -> u32 {
-        // a - b - (1 - carry_in)
-        let diff = a as i64 - b as i64 - (1 - carry_in as i64);
-        let res = diff as u32;
-        self.set_nz(res);
-        self.set_c(diff >= 0);
-        self.set_v(((a ^ b) & (a ^ res) & N) != 0);
-        res
+        self.set_nzcv(Self::sub_raw(a, b, carry_in))
     }
 
     /// Arithmetic shift/rotate for an immediate amount 0..=31 (ARM immediate
     /// shift form: LSR #0 means LSR #32, ASR #0 means ASR #32).
+    #[inline(always)]
     fn shift_imm(&self, value: u32, shift_type: u32, amount: u32, carry_in: bool) -> (u32, bool) {
         match shift_type {
             0 => {
@@ -496,6 +552,7 @@ impl Arm7 {
     }
 
     /// Shift by a register-specified amount (0..=255).
+    #[inline(always)]
     fn shift_reg(&self, value: u32, shift_type: u32, amount: u32, carry_in: bool) -> (u32, bool) {
         if amount == 0 {
             return (value, carry_in);
@@ -542,47 +599,23 @@ impl Arm7 {
 
     // ---- conditions ------------------------------------------------------
 
+    #[inline(always)]
     fn cond_ok(&self, cond: u32) -> bool {
-        let (n, z, c, v) = (
-            self.flag(N),
-            self.flag(Z),
-            self.flag(C),
-            self.flag(V),
-        );
-        match cond {
-            0 => z,
-            1 => !z,
-            2 => c,
-            3 => !c,
-            4 => n,
-            5 => !n,
-            6 => v,
-            7 => !v,
-            8 => c && !z,
-            9 => !c || z,
-            10 => n == v,
-            11 => n != v,
-            12 => !z && n == v,
-            13 => z || n != v,
-            _ => true,
-        }
+        CONDITIONS[cond as usize] >> (self.cpsr >> 28) & 1 != 0
     }
 
     // ---- exceptions ------------------------------------------------------
 
+    #[inline(never)]
     fn exception(&mut self, vector: u32, mode: u32, lr: u32) {
         let old_cpsr = self.cpsr;
         self.set_mode(mode);
         // SPSR_mode = old CPSR, LR_mode = return address, I (and F for FIQ) set.
         let idx = Self::spsr_index(mode);
-        let lr_idx = match mode {
-            MODE_FIQ => 14,
-            _ => 14,
-        };
         if let Some(i) = idx {
             self.spsr[i] = old_cpsr;
         }
-        self.r[lr_idx] = lr;
+        self.r[14] = lr;
         self.cpsr = (self.cpsr & !T) | I;
         if mode == MODE_FIQ {
             self.cpsr |= F;
@@ -602,38 +635,32 @@ impl Arm7 {
 
     // ---- one instruction --------------------------------------------------
 
-    /// Execute one instruction (ARM or Thumb, from the T bit) and return a
-    /// rough cycle count.
-    pub fn step(&mut self, bus: &mut impl ArmBus) -> u32 {
-        if self.halted {
-            return 1;
-        }
+    /// Execute one instruction, ARM or Thumb from the T bit. The bus counts
+    /// the time it takes.
+    #[inline]
+    pub fn step(&mut self, bus: &mut impl ArmBus) {
         if self.thumb() {
-            self.step_thumb(bus)
+            let instr = self.prefetch(bus, true);
+            self.r[15] = self.r[15].wrapping_add(2);
+            let top = (instr >> 8) as u8;
+            each_opcode!(top, top => self.exec_thumb(bus, u32::from(top) << 8 | instr & 0xff));
         } else {
-            self.step_arm(bus)
+            let instr = self.prefetch(bus, false);
+            self.r[15] = self.r[15].wrapping_add(4);
+            if self.cond_ok(instr >> 28) {
+                let top = (instr >> 20) as u8;
+                each_opcode!(top, top => self.exec_arm(bus, u32::from(top) << 20 | instr & 0x000f_ffff));
+            }
         }
     }
 
-    fn step_arm(&mut self, bus: &mut impl ArmBus) -> u32 {
-        let instr = self.prefetch(bus);
-        self.r[15] = self.r[15].wrapping_add(4);
-        let cond = instr >> 28;
-        if cond != 14 && !self.cond_ok(cond) {
-            return 1;
-        }
-        if cond == 15 {
-            // ARMv4: condition 1111 is "never" (unpredictable on v4T).
-            return 1;
-        }
-        self.exec_arm(bus, instr);
-        1
-    }
-
+    /// Called with constant bits 20-27 only, so each of the 256 kinds of
+    /// instruction becomes code of its own. `instr` comes without its condition.
+    #[inline(always)]
     fn exec_arm(&mut self, bus: &mut impl ArmBus, instr: u32) {
         // BX (ARMv4T): 0x012FFF1x — a data-processing encoding that is a
         // branch with state switch, not a TEQ.
-        if instr & 0x0fff_fff0 == 0x012f_ff10 {
+        if instr & 0x0ff0_0000 == 0x0120_0000 && instr & 0x000f_fff0 == 0x000f_ff10 {
             let rm = (instr & 0xf) as usize;
             let target = self.reg(rm);
             self.bx(target);
@@ -667,7 +694,7 @@ impl Arm7 {
             }
             7 => {
                 if instr & (1 << 24) != 0 {
-                    self.arm_swi(bus, instr & 0x00ff_ffff);
+                    self.software_interrupt(bus, instr & 0x00ff_ffff);
                 } else {
                     // Coprocessor (MRC/MCR/CDP): undefined on the GBA.
                     self.undefined();
@@ -677,6 +704,7 @@ impl Arm7 {
         }
     }
 
+    #[inline(never)]
     fn undefined(&mut self) {
         // Undefined instruction exception: vector 0x4, UND mode, LR = the
         // faulting instruction + 4 (the PC was already advanced past it).
@@ -684,7 +712,7 @@ impl Arm7 {
         self.exception(0x4, MODE_UND, lr);
     }
 
-    fn arm_swi(&mut self, bus: &mut impl ArmBus, comment: u32) {
+    fn software_interrupt(&mut self, bus: &mut impl ArmBus, comment: u32) {
         // A bus that knows the BIOS (the GBA) can emulate the call in place.
         if bus.swi(comment) {
             return;
@@ -694,6 +722,7 @@ impl Arm7 {
         self.exception(0x8, MODE_SVC, lr);
     }
 
+    #[inline(always)]
     fn arm_branch(&mut self, _bus: &mut impl ArmBus, instr: u32) {
         let link = instr & (1 << 24) != 0;
         let off = ((instr << 8) as i32) >> 6; // sign-extend 24 bits, << 2
@@ -707,6 +736,7 @@ impl Arm7 {
     /// One ALU operation on operands, returning (result, carry_out,
     /// overflow) without touching the CPSR. `op` is the ARM data-processing
     /// opcode 0..=15.
+    #[inline(always)]
     fn alu(op: u32, a: u32, b: u32, carry_in: u32) -> (u32, bool, bool) {
         match op {
             0x0 | 0x8 => (a & b, false, false),
@@ -735,6 +765,7 @@ impl Arm7 {
         }
     }
 
+    #[inline(always)]
     fn add_raw(a: u32, b: u32, carry_in: u32) -> (u32, bool, bool) {
         let sum = a as u64 + b as u64 + carry_in as u64;
         let r = sum as u32;
@@ -743,6 +774,7 @@ impl Arm7 {
         (r, c, v)
     }
 
+    #[inline(always)]
     fn sub_raw(a: u32, b: u32, carry_in: u32) -> (u32, bool, bool) {
         // a - b - (1 - carry_in)
         let diff = a as i64 - b as i64 - (1 - carry_in as i64);
@@ -752,7 +784,9 @@ impl Arm7 {
         (r, c, v)
     }
 
-    fn arm_data_proc(&mut self, _bus: &mut impl ArmBus, instr: u32, immediate: bool) {
+    /// MRS and MSR. False if `instr` is neither.
+    #[inline(never)]
+    fn status_transfer(&mut self, instr: u32, immediate: bool) -> bool {
         // MRS / MSR share the data-processing opcode space.
         // MRS: 00010 R 00 1111 Rd 0000 0000 0000
         if !immediate && instr & 0x0fbf_0fff == 0x010f_0000 {
@@ -767,7 +801,7 @@ impl Arm7 {
             } else {
                 self.r[rd] = v;
             }
-            return;
+            return true;
         }
         // MSR: 00010 R 10 (mask) (field mask) 0000 0000 Rm  (register)
         //      00110 R 10 (mask) 1111 rot imm8          (immediate)
@@ -821,6 +855,16 @@ impl Arm7 {
                 let v = (self.cpsr & !mask) | (op & mask);
                 self.write_cpsr(v);
             }
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn arm_data_proc(&mut self, bus: &mut impl ArmBus, instr: u32, immediate: bool) {
+        // MRS / MSR share the data-processing opcode space: the compares
+        // without S.
+        if instr & 0x0190_0000 == 0x0100_0000 && self.status_transfer(instr, immediate) {
             return;
         }
         let opcode = (instr >> 21) & 0xf;
@@ -844,6 +888,7 @@ impl Arm7 {
             // register (Rs) is read *before* that extra +4, so it sees PC+8.
             // Our r[15] at exec_arm entry is base+4 (step_arm already bumped it),
             // so Rm = r15+8, Rs = r15+4.
+            bus.idle(1);
             let rm_val = if rm == 15 { self.r[15].wrapping_add(8) } else { self.r[rm] };
             let amount = if rs == 15 { self.r[15].wrapping_add(4) } else { self.r[rs] };
             self.shift_reg(rm_val, shift_type, amount & 0xff, carry_in != 0)
@@ -867,12 +912,10 @@ impl Arm7 {
         // TST/TEQ/CMP/CMN always set the flags; other ops only with S.
         let set_flags = s || matches!(opcode, 0x8..=0xb);
         if set_flags {
-            self.set_nz(result);
             if logical {
-                self.set_c(shifter_carry);
+                self.set_nzc(result, shifter_carry);
             } else {
-                self.set_c(carry_out);
-                self.set_v(overflow);
+                self.set_nzcv((result, carry_out, overflow));
             }
         }
 
@@ -900,6 +943,7 @@ impl Arm7 {
 
     /// ARMv4 halfword and signed byte transfer: 000 P U I W L Rn Rd
     /// offset_hi 1 S H 1 offset_lo, i.e. bits 7 and 4 set and bit 5 clear.
+    #[inline(never)]
     fn arm_halfword_transfer(&mut self, bus: &mut impl ArmBus, instr: u32) {
         let p = instr & (1 << 24) != 0;
         let u = instr & (1 << 23) != 0;
@@ -919,6 +963,7 @@ impl Arm7 {
         let addr = if u { base.wrapping_add(offset) } else { base.wrapping_sub(offset) };
         let use_addr = if p { addr } else { base };
         if l {
+            bus.idle(1);
             let value = match sh {
                 1 => {
                     let v = bus.read16(use_addr) as u32;
@@ -995,6 +1040,14 @@ impl Arm7 {
             }
         }
         mask == 0
+    }
+
+    /// How long the multiplier works: a cycle per byte of `rhs`, without the
+    /// ones at the top that only repeat its sign.
+    #[inline]
+    fn multiply_cycles(rhs: u32, signed: bool) -> u32 {
+        let v = if signed { rhs ^ (rhs as i32 >> 31) as u32 } else { rhs };
+        (4 - v.leading_zeros() / 8).max(1)
     }
 
     /// Carry for a short (32-bit) multiply/logical-add, NBA model:
@@ -1083,9 +1136,11 @@ impl Arm7 {
         (sum ^ accum) >> 31 != 0
     }
 
+    #[inline(never)]
     fn arm_multiply_swap(&mut self, bus: &mut impl ArmBus, instr: u32) {
         if instr & (1 << 24) != 0 {
             // Swap.
+            bus.idle(1);
             let byte = instr & (1 << 22) != 0;
             let rn = ((instr >> 16) & 0xf) as usize;
             let rd = ((instr >> 12) & 0xf) as usize;
@@ -1140,6 +1195,7 @@ impl Arm7 {
             let acc_hi_v = if a && long {
                 if rd == 15 { self.r[15].wrapping_add(8) } else { self.reg(rd) }
             } else { 0 };
+            bus.idle(Self::multiply_cycles(rhs_v, signed || !long) + u32::from(a) + u32::from(long));
             if long {
                 let (lo, hi) = if signed {
                     let prod = (lhs_v as i32 as i64) * (rhs_v as i32 as i64);
@@ -1180,6 +1236,7 @@ impl Arm7 {
         }
     }
 
+    #[inline(always)]
     fn arm_single_transfer(&mut self, bus: &mut impl ArmBus, instr: u32) {
         let i_bit = instr & (1 << 25) != 0; // register offset
         let p = instr & (1 << 24) != 0; // pre-index
@@ -1209,6 +1266,7 @@ impl Arm7 {
         let addr = if u { base.wrapping_add(offset) } else { base.wrapping_sub(offset) };
         let use_addr = if p { addr } else { base };
         if l {
+            bus.idle(1);
             let value = if b {
                 bus.read8(use_addr) as u32
             } else {
@@ -1247,6 +1305,7 @@ impl Arm7 {
         }
     }
 
+    #[inline(never)]
     fn arm_block_transfer(&mut self, bus: &mut impl ArmBus, instr: u32) {
         let p = instr & (1 << 24) != 0; // pre
         let u = instr & (1 << 23) != 0; // up
@@ -1295,10 +1354,11 @@ impl Arm7 {
             // NBA order: at the first slot the writeback is applied, then
             // each register (including the base, if listed) is overwritten
             // with its loaded value.
+            bus.idle(1);
             let mut first_done = false;
             for reg in 0..16 {
                 if list & (1 << reg) != 0 {
-                    let v = bus.read32(cur & !3);
+                    let v = if first_done { bus.read32_next(cur & !3) } else { bus.read32(cur & !3) };
                     cur = cur.wrapping_add(4);
                     if w && !first_done && rn != 15 {
                         self.r[rn] = new_base;
@@ -1330,6 +1390,7 @@ impl Arm7 {
             // it is the first (lowest) entry, otherwise the NEW base.
             let base_in_list = list & (1 << rn) != 0;
             let first_in_list = base_in_list && (list & ((1 << rn) - 1)) == 0;
+            let mut first_done = false;
             for reg in 0..16 {
                 if list & (1 << reg) != 0 {
                     // STM stores PC+12 when the list contains R15.
@@ -1340,7 +1401,12 @@ impl Arm7 {
                     } else {
                         self.reg(reg)
                     };
-                    bus.write32(cur & !3, v);
+                    if first_done {
+                        bus.write32_next(cur & !3, v);
+                    } else {
+                        bus.write32(cur & !3, v);
+                    }
+                    first_done = true;
                     cur = cur.wrapping_add(4);
                 }
             }
@@ -1358,454 +1424,271 @@ impl Arm7 {
 
     // ---- Thumb ----------------------------------------------------------
 
-    fn step_thumb(&mut self, bus: &mut impl ArmBus) -> u32 {
-        let instr = self.prefetch(bus);
-        self.r[15] = self.r[15].wrapping_add(2);
-        self.exec_thumb(bus, instr);
-        1
-    }
-
+    /// Called with constant bits 8-15 only, like [`Self::exec_arm`].
+    #[inline(always)]
     fn exec_thumb(&mut self, bus: &mut impl ArmBus, instr: u32) {
-        match instr >> 12 {
-            0x0 | 0x1 => {
-                // Format 1 is bits 15-11 = 000xx (LSL/LSR/ASR by imm5);
-                // Format 2 (add/sub) is bits 15-11 = 00011.
-                if (instr >> 11) & 3 != 3 {
-                    // Format 1: move shifted register (LSL/LSR/ASR #imm5)
-                    let sh = (instr >> 11) & 3;
-                    let amount = (instr >> 6) & 0x1f;
-                    let rs = ((instr >> 3) & 7) as usize;
-                    let rd = (instr & 7) as usize;
-                    let (v, c) = self.shift_imm(self.r[rs], sh, amount, self.flag(C));
-                    self.r[rd] = v;
-                    self.set_nz(v);
-                    self.set_c(c);
-                } else {
-                    // Format 2: ADD/SUB register or imm3
-                    let imm = instr & (1 << 10) != 0;
-                    let sub = instr & (1 << 9) != 0;
-                    let rn = ((instr >> 6) & 7) as usize;
-                    let rs = ((instr >> 3) & 7) as usize;
-                    let rd = (instr & 7) as usize;
-                    let b = if imm { rn as u32 } else { self.r[rn] };
-                    let a = self.r[rs];
-                    let res = if sub { self.sub_flags(a, b, 1) } else { self.add_flags(a, b, 0) };
-                    self.r[rd] = res;
-                }
+        let rd = (instr & 7) as usize;
+        let rs = (instr >> 3 & 7) as usize;
+        let rn = (instr >> 6 & 7) as usize;
+        let high = (instr >> 8 & 7) as usize;
+        let imm5 = instr >> 6 & 0x1f;
+        let imm8 = instr & 0xff;
+        match instr >> 11 {
+            0..=2 => {
+                // Format 1: LSL/LSR/ASR by an immediate.
+                let (v, c) = self.shift_imm(self.r[rs], instr >> 11, imm5, self.flag(C));
+                self.r[rd] = v;
+                self.set_nzc(v, c);
             }
-            0x2 | 0x3 => {
-                // Format 3: MOV/CMP/ADD/SUB immediate 8
-                let op = (instr >> 11) & 3;
-                let rd = ((instr >> 8) & 7) as usize;
-                let imm = instr & 0xff;
-                match op {
-                    0 => {
-                        self.r[rd] = imm;
-                        self.set_nz(imm);
-                    }
+            3 => {
+                // Format 2: ADD/SUB a register or a 3-bit immediate.
+                let b = if instr & 1 << 10 != 0 { rn as u32 } else { self.r[rn] };
+                let a = self.r[rs];
+                self.r[rd] = if instr & 1 << 9 != 0 { self.sub_flags(a, b, 1) } else { self.add_flags(a, b, 0) };
+            }
+            4 => {
+                // Format 3: MOV/CMP/ADD/SUB with an 8-bit immediate.
+                self.r[high] = imm8;
+                self.set_nz(imm8);
+            }
+            5 => {
+                self.sub_flags(self.r[high], imm8, 1);
+            }
+            6 => self.r[high] = self.add_flags(self.r[high], imm8, 0),
+            7 => self.r[high] = self.sub_flags(self.r[high], imm8, 1),
+            8 if instr & 1 << 10 == 0 => self.thumb_alu(bus, instr >> 6 & 0xf, rs, rd),
+            8 => {
+                // Format 5: the high registers, and BX.
+                let rs = (instr >> 3 & 0xf) as usize;
+                let rd = rd | (instr >> 4 & 8) as usize;
+                let b = self.reg(rs);
+                match instr >> 8 & 3 {
+                    0 => self.set_reg(rd, self.reg(rd).wrapping_add(b)),
                     1 => {
-                        self.sub_flags(self.r[rd], imm, 1);
+                        self.sub_flags(self.reg(rd), b, 1);
                     }
-                    2 => {
-                        let r = self.add_flags(self.r[rd], imm, 0);
-                        self.r[rd] = r;
-                    }
-                    _ => {
-                        let r = self.sub_flags(self.r[rd], imm, 1);
-                        self.r[rd] = r;
-                    }
+                    2 => self.set_reg(rd, b),
+                    _ => self.bx(b),
                 }
             }
-            0x4 => {
-                match (instr >> 10) & 0x3f {
-                    0x10 => {
-                        // Format 4: ALU operations
-                    // Format 4: ALU operations
-                    let op = (instr >> 6) & 0xf;
-                    let rs = ((instr >> 3) & 7) as usize;
-                    let rd = (instr & 7) as usize;
-                    let a = self.r[rd];
-                    let b = self.r[rs];
-                    let c_in = self.flag(C) as u32;
-                    match op {
-                        0 => {
-                            let v = a & b;
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                        }
-                        1 => {
-                            let v = a ^ b;
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                        }
-                        2 => {
-                            let (v, c) = self.shift_reg(a, 0, b & 0xff, self.flag(C));
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                            self.set_c(c);
-                        }
-                        3 => {
-                            let (v, c) = self.shift_reg(a, 1, b & 0xff, self.flag(C));
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                            self.set_c(c);
-                        }
-                        4 => {
-                            let (v, c) = self.shift_reg(a, 2, b & 0xff, self.flag(C));
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                            self.set_c(c);
-                        }
-                        5 => {
-                            let res = self.add_flags(a, b, c_in);
-                            self.r[rd] = res;
-                        }
-                        6 => {
-                            let res = self.sub_flags(a, b, c_in);
-                            self.r[rd] = res;
-                        }
-                        7 => {
-                            let (v, c) = self.shift_reg(a, 3, b & 0xff, self.flag(C));
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                            self.set_c(c);
-                        }
-                        8 => {
-                            let v = a & b;
-                            self.set_nz(v);
-                        }
-                        9 => {
-                            let res = self.sub_flags(0, b, 1);
-                            self.r[rd] = res;
-                        }
-                        10 => {
-                            self.sub_flags(a, b, 1);
-                        }
-                        11 => {
-                            self.add_flags(a, b, 0);
-                        }
-                        12 => {
-                            let v = a | b;
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                        }
-                        13 => {
-                            // NBA Thumb MUL: lhs is the src field (rs), rhs is
-                            // the dst field (rd); C comes from the Booth carry
-                            // model on that ordering.
-                            let v = a.wrapping_mul(b);
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                            self.set_flag(C, Self::multiply_carry_short(b, a, 0));
-                        }
-                        14 => {
-                            let v = a & !b;
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                        }
-                        _ => {
-                            let v = !b;
-                            self.r[rd] = v;
-                            self.set_nz(v);
-                        }
-                    }
-                    }
-                    0x11 => {
-                        // Format 5: hi register operations / BX
-                    // Format 5: hi register operations / BX (bits 15-10 = 010001)
-                    let op = (instr >> 8) & 3;
-                    let h1 = (instr >> 7) & 1;
-                    let h2 = (instr >> 6) & 1;
-                    let rs = (((instr >> 3) & 7) | (h2 << 3)) as usize;
-                    let rd = (((instr & 7) | (h1 << 3)) as usize).min(15);
-                    match op {
-                        0 => {
-                            let v = self.reg(rd).wrapping_add(self.reg(rs));
-                            if rd == 15 {
-                                self.branch(v);
-                            } else {
-                                self.r[rd] = v;
-                            }
-                        }
-                        1 => {
-                            self.sub_flags(self.reg(rd), self.reg(rs), 1);
-                        }
-                        2 => {
-                            let v = self.reg(rs);
-                            if rd == 15 {
-                                self.branch(v);
-                            } else {
-                                self.r[rd] = v;
-                            }
-                        }
-                        _ => {
-                            let target = self.reg(rs);
-                            self.bx(target);
-                        }
-                    }
-                    }
-                    _ => {
-                        // Format 6: PC-relative load (01001)
-                    // Format 6: PC-relative load (bits 15-11 = 01001)
-                    let rd = ((instr >> 8) & 7) as usize;
-                    let addr = (self.reg(15) & !3).wrapping_add((instr & 0xff) * 4);
-                    self.r[rd] = bus.read32(addr);
-                    }
-                }
+            9 => {
+                // Format 6: PC-relative load.
+                bus.idle(1);
+                let addr = (self.reg(15) & !3).wrapping_add(imm8 * 4);
+                self.r[high] = bus.read32(addr);
             }
-            0x5 => {
-                // Format 8: load/store with register offset
-                let rm = ((instr >> 6) & 7) as usize;
-                let rb = ((instr >> 3) & 7) as usize;
-                let rd = (instr & 7) as usize;
-                let op = (instr >> 9) & 7;
-                let addr = self.r[rb].wrapping_add(self.r[rm]);
-                match op {
-                    0 => {
-                        // STR (raw address; the bus aligns and rotates)
-                        bus.write32(addr, self.r[rd]);
-                    }
-                    1 => {
-                        // STRH
-                        bus.write16(addr, self.r[rd] as u16);
-                    }
-                    2 => {
-                        // STRB
-                        bus.write8(addr, self.r[rd] as u8);
-                    }
+            10 | 11 => {
+                // Formats 7 and 8: load/store with a register offset.
+                let addr = self.r[rs].wrapping_add(self.r[rn]);
+                match instr >> 9 & 7 {
+                    // Raw addresses in stores: the bus aligns and rotates.
+                    0 => bus.write32(addr, self.r[rd]),
+                    1 => bus.write16(addr, self.r[rd] as u16),
+                    2 => bus.write8(addr, self.r[rd] as u8),
                     3 => {
-                        // LDSB (sign-extend)
-                        self.r[rd] = bus.read8(addr) as i8 as i32 as u32;
+                        bus.idle(1);
+                        self.r[rd] = bus.read8(addr) as i8 as u32;
                     }
-                    4 => {
-                        // LDR: misaligned word loads rotate right by 8*(addr&3).
-                        let mut v = bus.read32(addr & !3);
-                        if (addr & 3) != 0 { v = v.rotate_right((addr & 3) * 8); }
-                        self.r[rd] = v;
-                    }
-                    5 => {
-                        // LDRH: bit0 misalignment rotates right by 8.
-                        let v = bus.read16(addr) as u32;
-                        self.r[rd] = if addr & 1 != 0 { v.rotate_right(8) } else { v };
-                    }
+                    4 => self.r[rd] = Self::load_word(bus, addr),
+                    5 => self.r[rd] = Self::load_half(bus, addr),
                     6 => {
-                        // LDRB
-                        self.r[rd] = bus.read8(addr) as u32;
+                        bus.idle(1);
+                        self.r[rd] = u32::from(bus.read8(addr));
                     }
                     _ => {
-                        // LDSH: misaligned reads the halfword, rotates right
-                        // by 8 and sign-extends the low byte.
-                        if addr & 1 != 0 {
-                            let v = (bus.read16(addr) as u32).rotate_right(8);
-                            self.r[rd] = (v as u8 as i8) as i32 as u32;
-                        } else {
-                            self.r[rd] = bus.read16(addr) as i16 as i32 as u32;
-                        }
+                        // A misaligned LDSH sign-extends the byte.
+                        let v = Self::load_half(bus, addr);
+                        self.r[rd] = if addr & 1 != 0 { v as i8 as u32 } else { v as i16 as u32 };
                     }
                 }
             }
-            0x6 | 0x7 => {
-                // Format 9: load/store with immediate offset
-                let byte = instr & (1 << 12) != 0;
-                let load = instr & (1 << 11) != 0;
-                let imm5 = (instr >> 6) & 0x1f;
-                let rb = ((instr >> 3) & 7) as usize;
-                let rd = (instr & 7) as usize;
-                let off = if byte { imm5 } else { imm5 * 4 };
-                let addr = self.r[rb].wrapping_add(off);
-                if load {
-                    self.r[rd] = if byte {
-                        bus.read8(addr) as u32
-                    } else {
-                        // Thumb word load: misaligned reads rotate right.
-                        let mut v = bus.read32(addr & !3);
-                        if (addr & 3) != 0 { v = v.rotate_right((addr & 3) * 8); }
-                        v
-                    };
-                } else if byte {
-                    bus.write8(addr, self.r[rd] as u8);
-                } else {
-                    bus.write32(addr, self.r[rd]);
+            // Format 9: load/store with an immediate offset.
+            12 => bus.write32(self.r[rs].wrapping_add(imm5 * 4), self.r[rd]),
+            13 => self.r[rd] = Self::load_word(bus, self.r[rs].wrapping_add(imm5 * 4)),
+            14 => bus.write8(self.r[rs].wrapping_add(imm5), self.r[rd] as u8),
+            15 => {
+                bus.idle(1);
+                self.r[rd] = u32::from(bus.read8(self.r[rs].wrapping_add(imm5)));
+            }
+            // Format 10: load/store halfword.
+            16 => bus.write16(self.r[rs].wrapping_add(imm5 * 2), self.r[rd] as u16),
+            17 => self.r[rd] = Self::load_half(bus, self.r[rs].wrapping_add(imm5 * 2)),
+            // Format 11: SP-relative load/store.
+            18 => bus.write32(self.r[13].wrapping_add(imm8 * 4), self.r[high]),
+            19 => self.r[high] = Self::load_word(bus, self.r[13].wrapping_add(imm8 * 4)),
+            // Format 12: an address from PC or SP.
+            20 => self.r[high] = (self.reg(15) & !3).wrapping_add(imm8 * 4),
+            21 => self.r[high] = self.r[13].wrapping_add(imm8 * 4),
+            22 | 23 if instr & 0x0600 == 0x0400 => {
+                self.thumb_push_pop(bus, instr & 1 << 11 != 0, imm8 | (instr & 0x100));
+            }
+            22 | 23 => {
+                // Format 13: move SP.
+                let by = (instr & 0x7f) * 4;
+                self.r[13] = if instr & 0x80 != 0 { self.r[13].wrapping_sub(by) } else { self.r[13].wrapping_add(by) };
+            }
+            24 | 25 => self.thumb_block_transfer(bus, instr & 1 << 11 != 0, high, imm8),
+            26 | 27 if instr & 0x0f00 == 0x0f00 => self.software_interrupt(bus, imm8),
+            26 | 27 => {
+                // Format 16: conditional branch.
+                if self.cond_ok(instr >> 8 & 0xf) {
+                    let off = (imm8 as i8 as u32) << 1;
+                    self.branch(self.r[15].wrapping_add(2).wrapping_add(off));
                 }
             }
-            0x8 => {
-                // Format 10: load/store halfword
-                let load = instr & (1 << 11) != 0;
-                let imm5 = (instr >> 6) & 0x1f;
-                let rb = ((instr >> 3) & 7) as usize;
-                let rd = (instr & 7) as usize;
-                let addr = self.r[rb].wrapping_add(imm5 * 2);
-                if load {
-                    let v = bus.read16(addr) as u32;
-                    // Thumb halfword load: bit0 misalignment rotates right by 8.
-                    self.r[rd] = if addr & 1 != 0 { v.rotate_right(8) } else { v };
-                } else {
-                    bus.write16(addr, self.r[rd] as u16);
-                }
+            28 | 29 => {
+                // Format 18: branch.
+                let off = ((instr << 21) as i32 >> 20) as u32;
+                self.branch(self.r[15].wrapping_add(2).wrapping_add(off));
             }
-            0x9 => {
-                // Format 11: SP-relative load/store
-                let load = instr & (1 << 11) != 0;
-                let rd = ((instr >> 8) & 7) as usize;
-                let addr = self.r[13].wrapping_add((instr & 0xff) * 4);
-                if load {
-                    let mut v = bus.read32(addr & !3);
-                    if (addr & 3) != 0 { v = v.rotate_right((addr & 3) * 8); }
-                    self.r[rd] = v;
-                } else {
-                    bus.write32(addr, self.r[rd]);
-                }
+            30 => {
+                // Format 19: the first half of BL keeps the upper offset in LR.
+                let off = ((instr << 21) as i32 >> 9) as u32;
+                self.r[14] = self.r[15].wrapping_add(2).wrapping_add(off);
             }
-            0xa => {
-                // Format 12: load address (PC or SP relative)
-                let sp = instr & (1 << 11) != 0;
-                let rd = ((instr >> 8) & 7) as usize;
-                let base = if sp { self.r[13] } else { self.reg(15) & !3 };
-                self.r[rd] = base.wrapping_add((instr & 0xff) * 4);
-            }
-            0xb => {
-                if instr & 0x0600 == 0x0400 {
-                    // Format 14: PUSH / POP
-                    let pop = instr & (1 << 11) != 0;
-                    let extra = instr & (1 << 8) != 0;
-                    let mut addr = self.r[13];
-                    if pop {
-                        for reg in 0..8 {
-                            if instr & (1 << reg) != 0 {
-                                self.r[reg] = bus.read32(addr & !3);
-                                addr = addr.wrapping_add(4);
-                            }
-                        }
-                        if extra {
-                            let v = bus.read32(addr & !3);
-                            addr = addr.wrapping_add(4);
-                            self.branch(v);
-                        }
-                        self.r[13] = addr;
-                    } else {
-                        let count = (instr & 0xff).count_ones() + extra as u32;
-                        let base = self.r[13].wrapping_sub(count * 4);
-                        addr = base;
-                        for reg in 0..8 {
-                            if instr & (1 << reg) != 0 {
-                                bus.write32(addr & !3, self.r[reg]);
-                                addr = addr.wrapping_add(4);
-                            }
-                        }
-                        if extra {
-                            bus.write32(addr & !3, self.r[14]);
-                            addr = addr.wrapping_add(4);
-                        }
-                        self.r[13] = base;
-                        let _ = addr;
-                    }
-                } else {
-                    // Format 13: add offset to SP
-                    let imm7 = instr & 0x7f;
-                    if instr & (1 << 7) != 0 {
-                        self.r[13] = self.r[13].wrapping_sub(imm7 * 4);
-                    } else {
-                        self.r[13] = self.r[13].wrapping_add(imm7 * 4);
-                    }
-                }
-            }
-            0xc => {
-                // Format 15: LDMIA / STMIA
-                let load = instr & (1 << 11) != 0;
-                let rb = ((instr >> 8) & 7) as usize;
-                let rlist = instr & 0xff;
-                let mut addr = self.r[rb];
-                if rlist == 0 {
-                    // ARMv4: empty list transfers PC and advances Rb by 0x40.
-                    if load {
-                        let v = bus.read32(addr & !3);
-                        self.r[rb] = self.r[rb].wrapping_add(0x40);
-                        self.branch(v);
-                    } else {
-                        // Thumb STM of PC stores the instruction address + 6.
-                        bus.write32(addr & !3, self.r[15].wrapping_add(4));
-                        self.r[rb] = self.r[rb].wrapping_add(0x40);
-                    }
-                    return;
-                }
-                if load {
-                    let mut new_rb = None;
-                    for reg in 0..8 {
-                        if rlist & (1 << reg) != 0 {
-                            let v = bus.read32(addr & !3);
-                            addr = addr.wrapping_add(4);
-                            if reg == rb {
-                                new_rb = Some(v);
-                            } else {
-                                self.r[reg] = v;
-                            }
-                        }
-                    }
-                    self.r[rb] = new_rb.unwrap_or(addr);
-                } else {
-                    // Same ARMv4 base-in-rlist rule as ARM STM: the OLD base
-                    // if it's the first entry, else the NEW base.
-                    let new_base = self.r[rb].wrapping_add(rlist.count_ones() * 4);
-                    let base_in_list = rlist & (1 << rb) != 0;
-                    let first_in_list = base_in_list && (rlist & ((1 << rb) - 1)) == 0;
-                    for reg in 0..8 {
-                        if rlist & (1 << reg) != 0 {
-                            let v = if reg == rb && base_in_list && !first_in_list {
-                                new_base
-                            } else {
-                                self.r[reg]
-                            };
-                            bus.write32(addr & !3, v);
-                            addr = addr.wrapping_add(4);
-                        }
-                    }
-                    self.r[rb] = new_base;
-                }
-            }
-            0xd => {
-                if instr & 0x0f00 == 0x0f00 {
-                    // Format 17: SWI
-                    let comment = instr & 0xff;
-                    if bus.swi(comment) {
-                        return;
-                    }
-                    let lr = self.r[15];
-                    self.exception(0x8, MODE_SVC, lr);
-                } else {
-                    // Format 16: conditional branch
-                    let cond = (instr >> 8) & 0xf;
-                    if self.cond_ok(cond) {
-                        let off = (((instr & 0xff) as i32) << 24) >> 23;
-                        let target = (self.r[15].wrapping_add(2) as i32).wrapping_add(off) as u32;
-                        self.branch(target);
-                    }
-                }
-            }
-            0xe => {
-                // Format 18: unconditional branch
-                let off = (((instr & 0x7ff) as i32) << 21) >> 20;
-                let target = (self.r[15].wrapping_add(2) as i32).wrapping_add(off) as u32;
+            _ => {
+                let target = self.r[14].wrapping_add((instr & 0x7ff) << 1);
+                self.r[14] = self.r[15] | 1;
                 self.branch(target);
             }
-            0xf => {
-                // Format 19: long branch with link
-                if instr & (1 << 11) == 0 {
-                    // Prefix: H=0 — LR = PC+2 + offset.
-                    let off = (((instr & 0x7ff) as i32) << 21) >> 9;
-                    self.r[14] = (self.r[15].wrapping_add(2) as i32).wrapping_add(off) as u32;
-                } else {
-                    // Suffix: H=1 — LR = next instruction | 1, branch.
-                    let off = (instr & 0x7ff) << 1;
-                    let target = self.r[14].wrapping_add(off);
-                    self.r[14] = self.r[15] | 1;
-                    self.r[15] = target & !1;
-                    self.pipe_valid = false;
-                }
-            }
-            _ => self.undefined(),
         }
     }
 
+    /// LDR: a misaligned address rotates the word.
+    #[inline(always)]
+    fn load_word(bus: &mut impl ArmBus, addr: u32) -> u32 {
+        bus.idle(1);
+        bus.read32(addr & !3).rotate_right((addr & 3) * 8)
+    }
+
+    /// LDRH: an odd address rotates the halfword.
+    #[inline(always)]
+    fn load_half(bus: &mut impl ArmBus, addr: u32) -> u32 {
+        bus.idle(1);
+        u32::from(bus.read16(addr)).rotate_right((addr & 1) * 8)
+    }
+
+    /// Format 4: register operations.
+    #[inline]
+    fn thumb_alu(&mut self, bus: &mut impl ArmBus, op: u32, rs: usize, rd: usize) {
+        let (a, b) = (self.r[rd], self.r[rs]);
+        let carry = self.cpsr >> 29 & 1;
+        let shift = match op {
+            2 => Some(0),
+            3 => Some(1),
+            4 => Some(2),
+            7 => Some(3),
+            _ => None,
+        };
+        if let Some(kind) = shift {
+            bus.idle(1);
+            let (v, c) = self.shift_reg(a, kind, b & 0xff, carry != 0);
+            self.r[rd] = v;
+            self.set_nzc(v, c);
+            return;
+        }
+        let v = match op {
+            0 | 8 => a & b,
+            1 => a ^ b,
+            5 => {
+                self.r[rd] = self.add_flags(a, b, carry);
+                return;
+            }
+            6 => {
+                self.r[rd] = self.sub_flags(a, b, carry);
+                return;
+            }
+            9 => {
+                self.r[rd] = self.sub_flags(0, b, 1);
+                return;
+            }
+            10 => {
+                self.sub_flags(a, b, 1);
+                return;
+            }
+            11 => {
+                self.add_flags(a, b, 0);
+                return;
+            }
+            12 => a | b,
+            13 => {
+                bus.idle(Self::multiply_cycles(a, true));
+                self.set_flag(C, Self::multiply_carry_short(b, a, 0));
+                a.wrapping_mul(b)
+            }
+            14 => a & !b,
+            _ => !b,
+        };
+        if op != 8 {
+            self.r[rd] = v;
+        }
+        self.set_nz(v);
+    }
+
+    /// Format 14: PUSH and POP. Bit 8 of `list` is LR or PC.
+    #[inline(never)]
+    fn thumb_push_pop(&mut self, bus: &mut impl ArmBus, pop: bool, list: u32) {
+        let size = list.count_ones() * 4;
+        let sp = self.r[13];
+        let mut addr = if pop { sp } else { sp.wrapping_sub(size) } & !3;
+        if pop {
+            bus.idle(1);
+        }
+        let mut first = true;
+        for reg in (0..9).filter(|r| list >> r & 1 != 0) {
+            if pop {
+                let v = if first { bus.read32(addr) } else { bus.read32_next(addr) };
+                if reg == 8 { self.branch(v) } else { self.r[reg] = v }
+            } else {
+                let v = self.r[if reg == 8 { 14 } else { reg }];
+                if first { bus.write32(addr, v) } else { bus.write32_next(addr, v) }
+            }
+            first = false;
+            addr = addr.wrapping_add(4);
+        }
+        self.r[13] = if pop { sp.wrapping_add(size) } else { sp.wrapping_sub(size) };
+    }
+
+    /// Format 15: LDMIA and STMIA.
+    #[inline(never)]
+    fn thumb_block_transfer(&mut self, bus: &mut impl ArmBus, load: bool, rb: usize, list: u32) {
+        let base = self.r[rb];
+        if list == 0 {
+            // ARMv4: an empty list moves the PC, and Rb by 0x40.
+            self.r[rb] = base.wrapping_add(0x40);
+            if load {
+                let v = bus.read32(base & !3);
+                self.branch(v);
+            } else {
+                bus.write32(base & !3, self.r[15].wrapping_add(4));
+            }
+            return;
+        }
+        let end = base.wrapping_add(list.count_ones() * 4);
+        let mut addr = base & !3;
+        let mut first = true;
+        if load {
+            bus.idle(1);
+            self.r[rb] = end;
+        }
+        for reg in (0..8).filter(|r| list >> r & 1 != 0) {
+            if load {
+                self.r[reg] = if first { bus.read32(addr) } else { bus.read32_next(addr) };
+            } else {
+                // The base in the list: the old value if it comes first, else
+                // the new one.
+                let v = if reg == rb && !first { end } else { self.r[reg] };
+                if first { bus.write32(addr, v) } else { bus.write32_next(addr, v) }
+            }
+            first = false;
+            addr = addr.wrapping_add(4);
+        }
+        if !load {
+            self.r[rb] = end;
+        }
+    }
+
+    #[inline(always)]
     fn bx(&mut self, target: u32) {
         // ARM7TDMI keeps bit 1 of the target: the fetch masks it, and the
         // architectural R15 the vectors compare is target & !1 (+ bias).
