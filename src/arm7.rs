@@ -69,6 +69,14 @@ pub struct Arm7 {
     pub spsr: [u32; 5],
     /// Set when the next fetch should be the reset vector; not used by the core.
     pub halted: bool,
+    /// The ARM7TDMI's two-entry prefetch queue: `pipe[0]` is the instruction
+    /// about to execute, `pipe[1]` the one after it, and `pipe_addr` is the
+    /// bus address the next fetch will read. `pipe_thumb` records the state
+    /// the queue was filled in, so a state switch refills it.
+    pub pipe: [u32; 2],
+    pub pipe_addr: u32,
+    pub pipe_valid: bool,
+    pub pipe_thumb: bool,
 }
 
 impl Default for Arm7 {
@@ -90,6 +98,10 @@ impl Arm7 {
             r_user: [0; 2],
             spsr: [0; 5],
             halted: false,
+            pipe: [0; 2],
+            pipe_addr: 0,
+            pipe_valid: false,
+            pipe_thumb: false,
         };
         c.r[15] = 0;
         c
@@ -133,6 +145,46 @@ impl Arm7 {
     #[inline]
     pub fn branch(&mut self, addr: u32) {
         self.r[15] = if self.thumb() { addr & !1 } else { addr & !3 };
+        // A PC write flushes the prefetch queue.
+        self.pipe_valid = false;
+    }
+
+    /// Fetch the next instruction through the two-entry prefetch queue.
+    /// `r[15]` is the address of the instruction being executed (the caller
+    /// bumps it by the instruction size before executing). A branch or a CPSR
+    /// write clears `pipe_valid`, so the next fetch refills from the new PC.
+    fn prefetch(&mut self, bus: &mut impl ArmBus) -> u32 {
+        let thumb = self.thumb();
+        if !self.pipe_valid || self.pipe_thumb != thumb {
+            self.fill_pipe(bus, thumb);
+        }
+        let instr = self.pipe[0];
+        self.pipe[0] = self.pipe[1];
+        self.pipe[1] = if thumb {
+            bus.fetch16(self.pipe_addr) as u32
+        } else {
+            bus.fetch32(self.pipe_addr)
+        };
+        self.pipe_addr = self.pipe_addr.wrapping_add(if thumb { 2 } else { 4 });
+        instr
+    }
+
+    /// Fill both queue slots from `r[15]` in the given state.
+    fn fill_pipe(&mut self, bus: &mut impl ArmBus, thumb: bool) {
+        self.pipe_thumb = thumb;
+        self.pipe_valid = true;
+        let base = self.r[15];
+        if thumb {
+            let b = base & !1;
+            self.pipe[0] = bus.fetch16(b) as u32;
+            self.pipe[1] = bus.fetch16(b.wrapping_add(2)) as u32;
+            self.pipe_addr = b.wrapping_add(4);
+        } else {
+            let b = base & !3;
+            self.pipe[0] = bus.fetch32(b);
+            self.pipe[1] = bus.fetch32(b.wrapping_add(4));
+            self.pipe_addr = b.wrapping_add(8);
+        }
     }
 
     #[inline]
@@ -344,6 +396,7 @@ impl Arm7 {
 
     /// Write the CPSR (MSR / exception return), banking as the mode changes.
     pub fn write_cpsr(&mut self, v: u32) {
+        self.pipe_valid = false;
         let old = self.mode();
         let new = v & 0x1f;
         if new != old {
@@ -511,6 +564,7 @@ impl Arm7 {
             self.cpsr |= F;
         }
         self.r[15] = vector;
+        self.pipe_valid = false;
     }
 
     /// Take an IRQ (called by the machine when the interrupt line is asserted).
@@ -538,9 +592,8 @@ impl Arm7 {
     }
 
     fn step_arm(&mut self, bus: &mut impl ArmBus) -> u32 {
-        let pc = self.r[15] & !3;
-        let instr = bus.fetch32(pc);
-        self.r[15] = pc.wrapping_add(4);
+        let instr = self.prefetch(bus);
+        self.r[15] = self.r[15].wrapping_add(4);
         let cond = instr >> 28;
         if cond != 14 && !self.cond_ok(cond) {
             return 1;
@@ -716,14 +769,29 @@ impl Arm7 {
             if field_mask & 8 != 0 {
                 mask |= 0xff00_0000; // flags
             }
+            // In User mode (and only then) the control, extension and status
+            // bytes are read-only: only the flags byte can be written.
+            if !spsr && self.mode() == MODE_USR {
+                mask &= 0xff00_0000;
+            }
+            // A control-byte write in a privileged mode forces bit 4 of the
+            // mode unless the new mode is User (0x10).
+            let control_written = !spsr && self.mode() != MODE_USR && field_mask & 1 != 0;
             if spsr {
                 let cur = self.get_spsr();
-                let v = (cur & !mask) | (operand & mask);
+                let mut v = (cur & !mask) | (operand & mask);
+                // The SPSR's mode field: bit 4 is forced except for User.
+                if field_mask & 1 != 0 && (v & 0x1f) != MODE_USR {
+                    v |= 0x10;
+                }
                 if let Some(i) = Self::spsr_index(self.mode()) {
                     self.spsr[i] = v;
                 }
             } else {
-                let v = (self.cpsr & !mask) | (operand & mask);
+                let mut v = (self.cpsr & !mask) | (operand & mask);
+                if control_written && (v & 0x1f) != MODE_USR {
+                    v |= 0x10;
+                }
                 self.write_cpsr(v);
             }
             return;
@@ -1083,9 +1151,8 @@ impl Arm7 {
     // ---- Thumb ----------------------------------------------------------
 
     fn step_thumb(&mut self, bus: &mut impl ArmBus) -> u32 {
-        let pc = self.r[15] & !1;
-        let instr = bus.fetch16(pc) as u32;
-        self.r[15] = pc.wrapping_add(2);
+        let instr = self.prefetch(bus);
+        self.r[15] = self.r[15].wrapping_add(2);
         self.exec_thumb(bus, instr);
         1
     }
@@ -1518,6 +1585,7 @@ impl Arm7 {
                     let target = self.r[14].wrapping_add(off);
                     self.r[14] = self.r[15] | 1;
                     self.r[15] = target & !1;
+                    self.pipe_valid = false;
                 }
             }
             _ => self.undefined(),
@@ -1533,6 +1601,7 @@ impl Arm7 {
             self.cpsr &= !T;
         }
         self.r[15] = target & !1;
+        self.pipe_valid = false;
     }
 
 }
@@ -1611,6 +1680,44 @@ mod tests {
         // mov r1, #0x40000000 ; msr cpsr_f, r1 sets Z.
         let (cpu, _) = run(&[0xe3a0_1101, 0xe128_f001]);
         assert_ne!(cpu.cpsr & Z, 0);
+    }
+
+    #[test]
+    fn prefetch_queue_hides_a_store_into_the_next_instruction() {
+        // Self-modifying code: overwrite the instruction one slot ahead and
+        // check the already-prefetched one runs instead of the new one.
+        // mov r0,#0x08000000 ; mov r1,#1 ; mov r2,#2 ;
+        // str r1,[r0,#8] ; mov r3,#0x55
+        let mut bus = FlatBus::new(0x0800_0000, &[
+            0xe3a0_0408, // mov r0, #0x08000000
+            0xe3a0_1001, // mov r1, #1
+            0xe3a0_2002, // mov r2, #2
+            0xe580_1010, // str r1, [r0, #16] (overwrites slot 4)
+            0xe3a0_3055, // mov r3, #0x55  (already prefetched)
+        ]);
+        let mut cpu = Arm7::new();
+        cpu.r[15] = 0x0800_0000;
+        for _ in 0..5 {
+            cpu.step(&mut bus);
+        }
+        // The store landed in memory, but the CPU ran the prefetched copy of
+        // slot 4, so r3 is 0x55 rather than the stored 1.
+        assert_eq!(bus.read32(0x0800_0010), 1);
+        assert_eq!(cpu.r[3], 0x55, "the prefetched mov r3,#0x55 ran, not the store");
+    }
+
+    #[test]
+    fn msr_in_user_mode_only_writes_the_flags_byte() {
+        // msr cpsr_c, #0x1f (System) then msr cpsr_c, #0x13: in User mode the
+        // control byte is read-only, so the mode must not change.
+        let (cpu, _) = run(&[0xe321_f01f, 0xe321_f013]);
+        assert_eq!(cpu.mode(), 0x13, "System mode 0x1f -> 0x13 is allowed");
+        let (cpu, _) = run(&[0xe321_f010, 0xe321_f013]);
+        assert_eq!(cpu.mode(), 0x10, "in User mode the mode field is read-only");
+        // In a privileged mode writing the control byte forces bit 4 of the
+        // mode: 0x8a -> 0x9a.
+        let (cpu, _) = run(&[0xe3a0_108a, 0xe121_f001]); // mov r1,#0x8a ; msr cpsr_c, r1
+        assert_eq!(cpu.cpsr & 0x1f, 0x1a, "mode bit 4 is forced");
     }
 
     #[test]

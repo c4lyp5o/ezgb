@@ -5,7 +5,7 @@
 //! The CPU core lives in [`crate::arm7`]; this module connects it to RAM,
 //! VRAM, cartridge storage and the bus.
 
-use crate::arm7::{Arm7, ArmBus, MODE_IRQ, MODE_SVC};
+use crate::arm7::{Arm7, ArmBus, MODE_IRQ};
 use crate::state::{Reader, Writer};
 
 pub const SCREEN_W: usize = 240;
@@ -1651,6 +1651,9 @@ impl Gba {
         for i in 0..16 {
             self.cpu.r[i] = r.u32()?;
         }
+        // The prefetch queue is not stored in a save state (it is a cache of
+        // memory the state also restores): refill it from the restored PC.
+        self.cpu.pipe_valid = false;
         for v in self.cpu.r_fiq.iter_mut() {
             *v = r.u32()?;
         }
