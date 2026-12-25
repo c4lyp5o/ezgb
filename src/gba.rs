@@ -21,7 +21,7 @@ const LINES_PER_FRAME: u16 = 228;
 /// 16.78 MHz / 59.7275 fps.
 pub const CYCLES_PER_FRAME: u32 = CYCLES_PER_LINE * LINES_PER_FRAME as u32;
 
-pub const STATE_MAGIC: &[u8; 9] = b"EZGBAST01";
+pub const STATE_MAGIC: &[u8; 9] = b"EZGBAST02";
 
 /// One DMA channel's transfer state, latched when its enable bit goes 0→1.
 #[derive(Clone, Copy, Default)]
@@ -146,6 +146,8 @@ pub enum SaveKind {
     Sram,
     Flash64,
     Flash128,
+    Eeprom512,
+    Eeprom8k,
 }
 
 impl GbaCart {
@@ -163,6 +165,10 @@ impl GbaCart {
             SaveKind::Flash128
         } else if image.windows(8).any(|w| w == b"FLASH512") {
             SaveKind::Flash64
+        } else if image.windows(8).any(|w| w == b"EEPROM_V") {
+            // 512-byte vs 8 Kbyte EEPROMs both declare EEPROM_V; the size is
+            // picked at first use (see `eeprom_ensure`). Default to 512.
+            SaveKind::Eeprom512
         } else if image.windows(6).any(|w| w == b"SRAM_V") {
             SaveKind::Sram
         } else {
@@ -170,6 +176,8 @@ impl GbaCart {
         };
         let sram = match kind {
             SaveKind::Flash128 => vec![0xff; 0x20000],
+            SaveKind::Eeprom8k => vec![0xff; 0x2000],
+            SaveKind::Eeprom512 => vec![0xff; 0x200],
             SaveKind::Sram => vec![0xff; 0x8000],
             _ => vec![0xff; 0x10000],
         };
@@ -203,7 +211,50 @@ pub struct GbaBus {
     pub flash_unlock: u8,
     /// Flash bank for 128 KiB devices.
     pub flash_bank: u8,
+    /// EEPROM bit-serial command state. States: 0 idle, 1 got first command
+    /// bit, 2 write command (accumulating address/data), 3 read pending
+    /// (accumulating address), 4 reading out the 64-bit page, 5 write
+    /// settling (reads return busy until the settle cycle passes).
+    pub eeprom_cmd: u8,
+    /// EEPROM word address being built/read (address * 8 within the page).
+    pub eeprom_addr: u32,
+    /// Bits left of the read-out page (68 in all: 4 leading zeros to skip).
+    pub eeprom_read_remain: u32,
+    /// Cycles until a write's erase/program completes.
+    pub eeprom_settle: u32,
 }
+
+fn save_kind_code(k: SaveKind) -> u8 {
+    match k {
+        SaveKind::None => 0,
+        SaveKind::Sram => 1,
+        SaveKind::Flash64 => 2,
+        SaveKind::Flash128 => 3,
+        SaveKind::Eeprom512 => 4,
+        SaveKind::Eeprom8k => 5,
+    }
+}
+
+fn save_kind_from_code(c: u8) -> Option<SaveKind> {
+    Some(match c {
+        0 => SaveKind::None,
+        1 => SaveKind::Sram,
+        2 => SaveKind::Flash64,
+        3 => SaveKind::Flash128,
+        4 => SaveKind::Eeprom512,
+        5 => SaveKind::Eeprom8k,
+        _ => return None,
+    })
+}
+
+pub const EEPROM_COMMAND_NULL: u8 = 0;
+pub const EEPROM_COMMAND_PENDING: u8 = 1;
+pub const EEPROM_COMMAND_WRITE: u8 = 2;
+pub const EEPROM_COMMAND_READ_PENDING: u8 = 3;
+pub const EEPROM_COMMAND_READ: u8 = 4;
+
+/// Cycles the EEPROM is busy after a page write (mirrors mGBA).
+pub const EEPROM_SETTLE_CYCLES: u32 = 115000;
 
 impl GbaBus {
     pub fn new(cart: GbaCart, bios: Vec<u8>) -> Self {
@@ -224,6 +275,10 @@ impl GbaBus {
             flash_mode: 0,
             flash_unlock: 0,
             flash_bank: 0,
+            eeprom_cmd: 0,
+            eeprom_addr: 0,
+            eeprom_read_remain: 0,
+            eeprom_settle: 0,
         }
     }
 
@@ -530,7 +585,27 @@ impl GbaBus {
         };
         let mut sad = d.sad;
         let mut dad = d.dad;
+        // EEPROM is only reached by DMA3 halfword transfers with one side in
+        // the 0x0D window: a bit-serial link, one bit per transfer. The
+        // count handed to the chip runs down N, N-1, ... 1 (as mGBA does),
+        // so the address phase can tell itself apart from the data.
+        let eeprom = self.is_eeprom() && ch == 3 && !word;
+        let mut remaining = d.count as u32;
         for _ in 0..n {
+            if eeprom && (Self::region(sad) == 0x0d || Self::region(dad) == 0x0d) {
+                let write_size = remaining;
+                remaining = remaining.saturating_sub(1);
+                if Self::region(sad) == 0x0d {
+                    let bit = self.eeprom_dma_read();
+                    self.write_half_in(dad & !1, bit);
+                } else {
+                    let v = self.read_half(sad & !1);
+                    self.eeprom_write_bit(v, write_size);
+                }
+                sad = sad.wrapping_add(2);
+                dad = dad.wrapping_add(2);
+                continue;
+            }
             if fifo {
                 // Four words of bytes into the FIFO DAD names (0xA0 / 0xA4).
                 let v = self.read_word(sad & !3);
@@ -619,6 +694,103 @@ impl GbaBus {
         }
     }
 
+    /// Advance a DMA3 transfer between a RAM buffer and the EEPROM.
+    /// `addr` is the EEPROM-side address (region 0x0D). Channel-3 DMA at
+    /// 16-bit width with the EEPROM address as either endpoint is a bit
+    /// stream: each transferred halfword delivers one bit (bit 0) and each
+    /// halfword read back is one bit.
+    fn eeprom_dma_read(&mut self) -> u16 {
+        if self.eeprom_cmd != EEPROM_COMMAND_READ {
+            if self.eeprom_settle == 0 {
+                return 1;
+            }
+            return 0;
+        }
+        self.eeprom_read_remain = self.eeprom_read_remain.saturating_sub(1);
+        let remain = self.eeprom_read_remain;
+        if remain < 64 {
+            let step = 63 - remain;
+            let byte_addr = ((self.eeprom_addr + step) >> 3) as usize;
+            self.eeprom_ensure(byte_addr);
+            let data = if byte_addr >= self.cart.sram.len() {
+                0xff
+            } else {
+                (self.cart.sram[byte_addr] >> (0x7 - (step & 0x7))) & 1
+            };
+            if remain == 0 {
+                self.eeprom_cmd = EEPROM_COMMAND_NULL;
+            }
+            return data as u16;
+        }
+        0
+    }
+
+    fn is_eeprom(&self) -> bool {
+        matches!(self.cart.save_kind, SaveKind::Eeprom512 | SaveKind::Eeprom8k)
+    }
+
+    /// Grow the EEPROM image so `byte_addr` is readable (fresh pages are
+    /// 0xFF), promoting a 512-byte device to 8 Kbyte when address space
+    /// past the former end is used.
+    fn eeprom_ensure(&mut self, byte_addr: usize) {
+        if byte_addr >= 0x200 && self.cart.save_kind == SaveKind::Eeprom512 {
+            self.cart.save_kind = SaveKind::Eeprom8k;
+            if self.cart.sram.len() < 0x2000 {
+                self.cart.sram.resize(0x2000, 0xff);
+            }
+        }
+    }
+
+    /// Accept one bit written to the EEPROM (DMA3 write halfword).
+    fn eeprom_write_bit(&mut self, value: u16, next_count: u32) {
+        let bit = (value & 1) as u32;
+        match self.eeprom_cmd {
+            EEPROM_COMMAND_NULL => {
+                self.eeprom_cmd = bit as u8;
+            }
+            EEPROM_COMMAND_PENDING => {
+                self.eeprom_cmd = (self.eeprom_cmd << 1) | bit as u8;
+                if self.eeprom_cmd == EEPROM_COMMAND_WRITE {
+                    self.eeprom_addr = 0;
+                } else {
+                    // Read pending: the second command bit was set.
+                    self.eeprom_addr = 0;
+                }
+            }
+            EEPROM_COMMAND_WRITE => {
+                if next_count > 65 {
+                    // Address phase.
+                    self.eeprom_addr = (self.eeprom_addr << 1) | (bit << 6);
+                } else if next_count == 1 {
+                    // End of the write stream buffer: bits are in the chip,
+                    // settle is running; command returns to idle.
+                    self.eeprom_cmd = EEPROM_COMMAND_NULL;
+                } else {
+                    let byte_addr = (self.eeprom_addr >> 3) as usize;
+                    self.eeprom_ensure(byte_addr);
+                    if byte_addr < self.cart.sram.len() {
+                        let shift = 0x7 - (self.eeprom_addr & 0x7);
+                        let mut b = self.cart.sram[byte_addr];
+                        b &= !(1 << shift);
+                        b |= (bit as u8) << shift;
+                        self.cart.sram[byte_addr] = b;
+                    }
+                    self.eeprom_settle = EEPROM_SETTLE_CYCLES;
+                    self.eeprom_addr += 1;
+                }
+            }
+            EEPROM_COMMAND_READ_PENDING => {
+                if next_count > 1 {
+                    self.eeprom_addr = (self.eeprom_addr << 1) | (bit << 6);
+                } else {
+                    self.eeprom_read_remain = 68;
+                    self.eeprom_cmd = EEPROM_COMMAND_READ;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn read_half(&self, addr: u32) -> u16 {
         if Self::region(addr) == 0x04 {
             return self.read_io16(addr & 0x3fe);
@@ -700,6 +872,11 @@ impl ArmBus for GbaBus {
         if matches!(Self::region(addr), 0x0e | 0x0f) {
             let b = self.read_byte_in(addr) as u16;
             return b | (b << 8);
+        }
+        if Self::region(addr) == 0x0d && self.is_eeprom() {
+            // CPU reads of the EEPROM window observe the bit stream (ready
+            // poll returns 1 when idle, 0 while settling or streaming).
+            return self.eeprom_dma_read();
         }
         self.read_half(addr & !1)
     }
@@ -1339,6 +1516,7 @@ impl Gba {
     fn advance(&mut self, cycles: u32) {
         self.tick_timers(cycles);
         self.bus.sound.clock(cycles);
+        self.bus.eeprom_settle = self.bus.eeprom_settle.saturating_sub(cycles);
         self.line_cycle += cycles;
         while self.line_cycle >= CYCLES_PER_LINE {
             self.line_cycle -= CYCLES_PER_LINE;
@@ -2073,6 +2251,11 @@ impl Gba {
         w.bytes(&self.bus.palette);
         w.bytes(&self.bus.oam);
         w.bytes(&self.bus.ewram);
+        w.u8(save_kind_code(self.bus.cart.save_kind));
+        w.u8(self.bus.eeprom_cmd);
+        w.u32(self.bus.eeprom_addr);
+        w.u32(self.bus.eeprom_read_remain);
+        w.u32(self.bus.eeprom_settle);
         w.u32(self.bus.cart.sram.len() as u32);
         w.bytes(&self.bus.cart.sram);
         w.bytes(&self.frame.iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<_>>());
@@ -2145,11 +2328,20 @@ impl Gba {
         self.bus.oam.copy_from_slice(r.bytes(n)?);
         let n = self.bus.ewram.len();
         self.bus.ewram.copy_from_slice(r.bytes(n)?);
+        let kind = r.u8()?;
+        self.bus.cart.save_kind = save_kind_from_code(kind)
+            .ok_or_else(|| format!("state has unknown save kind {kind}"))?;
+        self.bus.eeprom_cmd = r.u8()?;
+        self.bus.eeprom_addr = r.u32()?;
+        self.bus.eeprom_read_remain = r.u32()?;
+        self.bus.eeprom_settle = r.u32()?;
         let sram_len = r.u32()? as usize;
         if sram_len > self.bus.cart.sram.len() {
-            return Err("save state has a larger save chip than the cartridge".into());
+            // An 8 Kbyte EEPROM promoted at runtime grows the chip.
+            self.bus.cart.sram.resize(sram_len, 0xff);
         }
         self.bus.cart.sram[..sram_len].copy_from_slice(r.bytes(sram_len)?);
+        self.bus.cart.sram.truncate(sram_len);
         let pixels = self.frame.len();
         let raw = r.bytes(pixels * 4)?;
         for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
@@ -2607,5 +2799,125 @@ mod tests {
         assert_eq!(gba.frame[0], 0x00ff_0000);
         assert_eq!(gba.frame[3], 0x00ff_0000);
         assert_eq!(gba.frame[4], 0x0000_00ff);
+    }
+
+    /// Drive a DMA3 halfword transfer into the EEPROM window.
+    fn eeprom_dma_bits(gba: &mut Gba, buf: u32, bits: &[u16]) {
+        for (i, b) in bits.iter().enumerate() {
+            gba.bus.write_half_in(buf + (i as u32) * 2, *b);
+        }
+        gba.bus.dma[3] = Dma {
+            sad: buf,
+            dad: 0x0d00_0000,
+            count: bits.len() as u32,
+            cnt_h: 0x8000,
+            active: true,
+        };
+        gba.bus.dma_run(3);
+    }
+
+    #[test]
+    fn eeprom_512_uses_a_six_bit_address_and_detects_the_magic() {
+        // A ROM declaring EEPROM_V gets a 512-byte chip.
+        let mut rom = vec![0u8; 0x200];
+        rom[0x20..0x28].copy_from_slice(b"EEPROM_V");
+        let mut gba = Gba::new(GbaCart::from_image(&rom));
+        assert_eq!(gba.bus.cart.save_kind, SaveKind::Eeprom512);
+        assert_eq!(gba.bus.cart.sram.len(), 0x200);
+        // Write page 5: 2 cmd + 6 addr + 64 data + 1 trailer = 73 bits.
+        let data = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        let mut bits: Vec<u16> = vec![1, 0];
+        for i in (0..6).rev() {
+            bits.push(((5u32 >> i) & 1) as u16);
+        }
+        for b in data {
+            for i in (0..8).rev() {
+                bits.push(((b as u32 >> i) & 1) as u16);
+            }
+        }
+        bits.push(0);
+        assert_eq!(bits.len(), 73);
+        eeprom_dma_bits(&mut gba, 0x0200_0000, &bits);
+        assert_eq!(gba.bus.cart.sram[40..48], data);
+        // A read command for the same page: 2 cmd + 6 addr + 1 = 9 bits.
+        let mut rbits: Vec<u16> = vec![1, 1];
+        for i in (0..6).rev() {
+            rbits.push(((5u32 >> i) & 1) as u16);
+        }
+        rbits.push(0);
+        eeprom_dma_bits(&mut gba, 0x0201_0000, &rbits);
+        assert_eq!(gba.bus.eeprom_cmd, EEPROM_COMMAND_READ);
+        // 68 bits out: 4 leading zeros then the 64 data bits.
+        let out = 0x0202_0000u32;
+        gba.bus.dma[3] = Dma {
+            sad: 0x0d00_0000,
+            dad: out,
+            count: 68,
+            cnt_h: 0x8000,
+            active: true,
+        };
+        gba.bus.dma_run(3);
+        let mut got = [0u8; 8];
+        for i in 0..64usize {
+            let v = gba.bus.read_half(out + (i as u32 + 4) * 2) & 1;
+            got[i / 8] = (got[i / 8] << 1) | v as u8;
+        }
+        assert_eq!(got, data);
+        assert_eq!(gba.bus.eeprom_cmd, EEPROM_COMMAND_NULL, "stream ends idle");
+    }
+
+    #[test]
+    fn eeprom_idle_reads_one_and_settling_reads_zero() {
+        let mut rom = vec![0u8; 0x200];
+        rom[0x20..0x28].copy_from_slice(b"EEPROM_V");
+        let mut gba = Gba::new(GbaCart::from_image(&rom));
+        // Idle: ready poll from the CPU returns 1.
+        assert_eq!(gba.bus.read16(0x0d00_0000), 1);
+        gba.bus.eeprom_settle = 3;
+        gba.advance(1);
+        assert_eq!(gba.bus.read16(0x0d00_0000), 0, "busy while settling");
+        gba.advance(2);
+        assert_eq!(gba.bus.read16(0x0d00_0000), 1, "ready again once settled");
+    }
+
+    #[test]
+    fn eeprom_write_then_read_roundtrip() {
+        // 8 Kbyte EEPROM: write is 2 cmd + 14 addr + 64 data + 1 trailer
+        // (the DMA count the chip sees counts down, so the last bit ends
+        // the stream); read is 2 cmd + 14 addr, then 68 bits out.
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        gba.bus.cart.save_kind = SaveKind::Eeprom8k;
+        gba.bus.cart.sram = vec![0xff; 0x2000];
+        let data = [0xA5u8, 0x3C, 0x0F, 0xF0, 0x5A, 0x5A, 0x11, 0x22];
+        fn push_bits(v: &mut Vec<u16>, word: u32, n: u32) {
+            for i in (0..n).rev() { v.push(((word >> i) & 1) as u16); }
+        }
+        // Write page at word 3 (byte 24..32): command bits 1,0.
+        let mut bits: Vec<u16> = vec![1, 0];
+        push_bits(&mut bits, 3, 14);
+        for b in data { push_bits(&mut bits, b as u32, 8); }
+        bits.push(0);
+        assert_eq!(bits.len(), 81);
+        let buf = 0x0200_0000u32;
+        for (i, b) in bits.iter().enumerate() { gba.bus.write_half_in(buf + (i as u32) * 2, *b); }
+        gba.bus.dma[3] = Dma { sad: buf, dad: 0x0d00_0000, count: bits.len() as u32, cnt_h: 0x8000, active: true };
+        gba.bus.dma_run(3);
+        assert!(gba.bus.eeprom_settle > 0, "write should be settling");
+        assert_eq!(gba.bus.cart.sram[24..32], data, "page written MSB-first");
+        // Read back the same page: command 0,1 then addr; 68 bits out.
+        // Read command bits are 1,1.
+        let mut rbits: Vec<u16> = vec![1, 1];
+        push_bits(&mut rbits, 3, 14);
+        rbits.push(0);
+        let rbuf = 0x0201_0000u32;
+        for (i, b) in rbits.iter().enumerate() { gba.bus.write_half_in(rbuf + (i as u32) * 2, *b); }
+        gba.bus.dma[3] = Dma { sad: rbuf, dad: 0x0d00_0000, count: rbits.len() as u32, cnt_h: 0x8000, active: true };
+        gba.bus.dma_run(3);
+        let out = 0x0202_0000u32;
+        gba.bus.dma[3] = Dma { sad: 0x0d00_0000, dad: out, count: 68, cnt_h: 0x8000, active: true };
+        gba.bus.dma_run(3);
+        let mut got = [0u8; 8];
+        for i in 0..64usize { let v = gba.bus.read_half(out + (i as u32 + 4) * 2) & 1; got[i / 8] = (got[i / 8] << 1) | v as u8; }
+        assert_eq!(got, data);
     }
 }
