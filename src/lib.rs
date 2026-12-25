@@ -12,6 +12,7 @@ pub mod cpu;
 pub mod fb;
 pub mod frame;
 pub mod gba;
+pub mod gba_sound;
 pub mod machine;
 pub mod pace;
 pub mod ppu;

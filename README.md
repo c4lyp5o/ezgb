@@ -196,7 +196,7 @@ Filters look best at a large **Window size**.
 | *unsupported cartridge mapper 0x..* | The game uses a cartridge chip ezgb does not have yet. See [which games run](DEVELOPER.md#which-games-run). |
 | *ROM header checksum mismatch* | The file is not a Game Boy ROM, or it is damaged. Get a clean copy. |
 | *zip: no .gb, .gbc or .gba file inside* | The zip has no Game Boy or Game Boy Advance ROM in it. Check what is in it. |
-| A `.gba` file shows a black screen or wrong picture | The Game Boy Advance core is early: the CPU, memory map, timers and bitmap modes run the test ROMs, and the window front end runs `.gba` games, but sound, DMA, sprites and mode 1/2 are not there yet. Use the command line (`ezgb --rom game.gba --frames 600 --dump out.png`) if the window shows nothing. |
+| A `.gba` file shows a black screen or wrong picture | The Game Boy Advance core runs the arm/thumb/memory/save/unsafe test ROMs, tile modes 0-2, bitmap modes 3-5, OBJ sprites, DMA, timers, the legacy sound channels and the FIFO Direct Sound, and the window front end runs `.gba` games. Still missing: windows, blending, mosaic, Flash EEPROM protocol beyond the common commands, and the ARM7TDMI prefetch pipeline. Use the command line (`ezgb --rom game.gba --frames 600 --dump out.png`) if the window shows nothing. |
 | *No sound: none of pacat, pw-cat, aplay works here* (Linux) | Install your desktop's sound tools, for example `sudo apt install pulseaudio-utils`. |
 | The game runs slowly | Choose **Sharp pixels**, or a smaller **Window size**. |
 

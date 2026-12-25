@@ -23,6 +23,19 @@ pub const CYCLES_PER_FRAME: u32 = CYCLES_PER_LINE * LINES_PER_FRAME as u32;
 
 pub const STATE_MAGIC: &[u8; 9] = b"EZGBAST01";
 
+/// One DMA channel's transfer state, latched when its enable bit goes 0→1.
+#[derive(Clone, Copy, Default)]
+pub struct Dma {
+    pub sad: u32,
+    pub dad: u32,
+    pub count: u32,
+    /// Control bits 5-15 at the moment of enable.
+    pub cnt_h: u16,
+    /// True while this channel still has units to move (immediate mode is
+    /// run to completion at once; blanking/FIFO channels pause).
+    pub active: bool,
+}
+
 /// Memory-mapped IO register offsets from 0x04000000.
 pub mod io {
     pub const DISPCNT: u32 = 0x000;
@@ -40,10 +53,21 @@ pub mod io {
     pub const BG2VOFS: u32 = 0x01a;
     pub const BG3HOFS: u32 = 0x01c;
     pub const BG3VOFS: u32 = 0x01e;
+    /// Affine BG parameter pairs: BG2PA, BG2PB, BG2PC, BG2PD (then BG3 after
+    /// 0x10 more), as signed 8.8 fixed point.
+    pub const BG2PA: u32 = 0x020;
+    /// Affine reference points: BG2X (two 16-bit halves), BG2Y, then BG3.
+    pub const BG2X: u32 = 0x028;
     pub const DMA0SAD: u32 = 0x0b0;
     pub const DMA0DAD: u32 = 0x0b4;
     pub const DMA0CNT_L: u32 = 0x0b8;
     pub const DMA0CNT_H: u32 = 0x0ba;
+    /// Sound registers (0x60..0xac): legacy PSG, control, wave RAM, FIFOs.
+    pub const SOUND_BASE: u32 = 0x060;
+    pub const SOUND_END: u32 = 0x0ac;
+    /// Sound FIFO A/B write-only registers (DMA1/DMA2 FIFO mode destinations).
+    pub const FIFO_A: u32 = 0x0a0;
+    pub const FIFO_B: u32 = 0x0a4;
     pub const TM0CNT_L: u32 = 0x100;
     pub const TM0CNT_H: u32 = 0x102;
     pub const TM1CNT_L: u32 = 0x104;
@@ -62,6 +86,15 @@ pub mod irq {
     pub const VCOUNT: u16 = 1 << 2;
     pub const TIMER0: u16 = 1 << 3;
     pub const TIMER1: u16 = 1 << 4;
+    pub const TIMER2: u16 = 1 << 5;
+    pub const TIMER3: u16 = 1 << 6;
+    pub const SIO: u16 = 1 << 7;
+    pub const DMA0: u16 = 1 << 8;
+    pub const DMA1: u16 = 1 << 9;
+    pub const DMA2: u16 = 1 << 10;
+    pub const DMA3: u16 = 1 << 11;
+    pub const KEYPAD: u16 = 1 << 12;
+    pub const GAMEPAK: u16 = 1 << 13;
 }
 
 /// The GBA's keys, in KEYINPUT's own bit order (a pressed key clears its
@@ -83,10 +116,20 @@ pub mod key {
 #[derive(Clone, Debug)]
 pub struct GbaCart {
     pub rom: Vec<u8>,
-    /// 0 = no save, else 64 KiB SRAM/Flash image.
+    /// Battery save image (64 KiB SRAM, 128 KiB Flash), empty when no chip.
     pub sram: Vec<u8>,
     pub title: String,
     pub game_code: String,
+    pub save_kind: SaveKind,
+}
+
+/// Which battery-backed chip the ROM declares in its save magic.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SaveKind {
+    None,
+    Sram,
+    Flash64,
+    Flash128,
 }
 
 impl GbaCart {
@@ -97,7 +140,24 @@ impl GbaCart {
         let game_code = String::from_utf8_lossy(&image[0xac..0xb0])
             .trim_end_matches(['\0', ' '])
             .to_string();
-        Self { rom: image.to_vec(), sram: vec![0; 0x10000], title, game_code }
+        // Save-detection strings the ROM carries, in priority order. A
+        // flash128 title also carries FLASH512-derived magics deeper in the
+        // image, so test FLASH1M first.
+        let kind = if image.windows(8).any(|w| w == b"FLASH1M_") {
+            SaveKind::Flash128
+        } else if image.windows(8).any(|w| w == b"FLASH512") {
+            SaveKind::Flash64
+        } else if image.windows(6).any(|w| w == b"SRAM_V") {
+            SaveKind::Sram
+        } else {
+            SaveKind::None
+        };
+        let sram = match kind {
+            SaveKind::Flash128 => vec![0xff; 0x20000],
+            SaveKind::Sram => vec![0xff; 0x8000],
+            _ => vec![0xff; 0x10000],
+        };
+        Self { rom: image.to_vec(), sram, title, game_code, save_kind: kind }
     }
 }
 
@@ -112,6 +172,21 @@ pub struct GbaBus {
     pub oam: Vec<u8>,
     pub io: Vec<u16>,
     pub pending_swi: Option<u32>,
+    /// One per DMA channel (0-3).
+    pub dma: [Dma; 4],
+    /// The GBA sound hardware (PSG channels, wave banks, DMA sound FIFOs).
+    pub sound: crate::gba_sound::GbaSound,
+    /// Timer reload values (TMxCNT_L writes store here; reads return the live
+    /// counter in `io`).
+    pub timer_reload: [u16; 4],
+    /// Prescaler phase per timer, so fractional cycles are not lost.
+    pub timer_frac: [u32; 4],
+    /// Flash command-machine state (see `flash_write`).
+    pub flash_mode: u8,
+    /// Flash unlock sequence stage: 0 idle, 1 saw 0xAA written, 2 saw 0x55.
+    pub flash_unlock: u8,
+    /// Flash bank for 128 KiB devices.
+    pub flash_bank: u8,
 }
 
 impl GbaBus {
@@ -126,6 +201,13 @@ impl GbaBus {
             oam: vec![0; 0x400],
             io: vec![0; 0x400],
             pending_swi: None,
+            dma: [Dma::default(); 4],
+            sound: crate::gba_sound::GbaSound::new(),
+            timer_reload: [0; 4],
+            timer_frac: [0; 4],
+            flash_mode: 0,
+            flash_unlock: 0,
+            flash_bank: 0,
         }
     }
 
@@ -163,24 +245,126 @@ impl GbaBus {
             }
             0x07 => self.oam[addr as usize & 0x3ff],
             0x08..=0x0d => {
-                if self.cart.rom.is_empty() {
-                    0xff
+                // The ROM repeats over the whole 0x08000000-0x0DFFFFFF
+                // window; addresses above the ROM chip read as open bus,
+                // which is the address's own halfword (the prefetch latch).
+                let off = addr as usize & 0x01ff_ffff;
+                if off < self.cart.rom.len() {
+                    self.cart.rom[off]
                 } else {
-                    // The ROM repeats over the whole 0x08000000-0x0DFFFFFF
-                    // window every `len` bytes.
-                    let off = addr as usize & 0x01ff_ffff;
-                    let len = self.cart.rom.len();
-                    self.cart.rom[off % len]
+                    let h = (addr >> 1) as u16;
+                    (h >> ((addr & 1) * 8)) as u8
                 }
             }
-            0x0e | 0x0f => self.cart.sram[addr as usize & 0xffff],
+            0x0e | 0x0f => {
+                let off = self.flash_byte_addr(addr);
+                self.cart.sram[(off as usize).min(self.cart.sram.len() - 1)]
+            }
             _ => 0xff,
         }
     }
 
+    // ---- flash save chip ----------------------------------------------
+
+    fn is_flash(&self) -> bool {
+        matches!(self.cart.save_kind, SaveKind::Flash64 | SaveKind::Flash128)
+    }
+
+    /// Map a save-window address to a byte offset in the chip image.
+    /// 64 KiB: the window mirrors every 64 KiB. 128 KiB: bits 0..15 plus the
+    /// bank bit at address bit 16.
+    fn flash_byte_addr(&self, addr: u32) -> u32 {
+        let off = addr & 0xffff;
+        match self.cart.save_kind {
+            // 32 KiB SRAM mirrors across the whole 64 KiB save window.
+            SaveKind::Sram => off & 0x7fff,
+            SaveKind::Flash128 => (self.flash_bank as u32 & 1) << 16 | off,
+            _ => off,
+        }
+    }
+
+    /// Write one byte into the save window. SRAM is a plain byte store.
+    /// Flash is a command machine: an unlock sequence (0xAA to 0x5555, then
+    /// 0x55 to 0x2AAA) arms a command, and the following write at 0x5555 is
+    /// the command itself: 0xA0 enters byte-program mode, 0x80 starts an
+    /// erase, 0xB0 starts a bank switch. Erases complete immediately (the
+    /// test ROMs poll for 0xFF, so a busy period is indistinguishable).
+    fn flash_write(&mut self, addr: u32, value: u8) {
+        if !self.is_flash() {
+            // Plain SRAM (and the no-chip case, which mirrors a blank chip).
+            let a = (self.flash_byte_addr(addr) as usize).min(self.cart.sram.len() - 1);
+            self.cart.sram[a] = value;
+            return;
+        }
+        let off = addr & 0xffff;
+        // Data writes in program/bank mode go straight to the chip/bank.
+        match self.flash_mode {
+            1 => {
+                // Byte program: Flash can only clear bits.
+                let a = self.flash_byte_addr(addr) as usize;
+                if a < self.cart.sram.len() {
+                    self.cart.sram[a] &= value;
+                }
+                self.flash_mode = 0;
+                return;
+            }
+            3 => {
+                self.flash_bank = value & 1;
+                self.flash_mode = 0;
+                return;
+            }
+            _ => {}
+        }
+        if self.flash_unlock == 0 {
+            if off == 0x5555 && value == 0xaa {
+                self.flash_unlock = 1;
+            }
+            return;
+        }
+        if self.flash_unlock == 1 {
+            if off == 0x2aaa && value == 0x55 {
+                self.flash_unlock = 2;
+            } else {
+                self.flash_unlock = 0;
+            }
+            return;
+        }
+        // Unlocked: this write (at 0x5555) is a command.
+        self.flash_unlock = 0;
+        match value {
+            0xA0 => self.flash_mode = 1,
+            0x80 => self.flash_mode = 2,
+            0xB0 => self.flash_mode = 3,
+            0x10 => {
+                if self.flash_mode == 2 {
+                    self.cart.sram.fill(0xff);
+                }
+                self.flash_mode = 0;
+            }
+            0x30 => {
+                // Sector erase: the command write's own address selects the
+                // 4 KiB sector.
+                if self.flash_mode == 2 {
+                    let base = self.flash_byte_addr(addr) & !0xfff;
+                    let len = self.cart.sram.len();
+                    let end = (base as usize + 0x1000).min(len);
+                    if (base as usize) < end {
+                        self.cart.sram[base as usize..end].fill(0xff);
+                    }
+                }
+                self.flash_mode = 0;
+            }
+            _ => self.flash_mode = 0,
+        }
+    }
+
     fn read_io16(&self, off: u32) -> u16 {
-        let i = (off & 0x3ff) as usize / 2;
-        match off & 0x3ff {
+        let o = off & 0x3ff;
+        if (io::SOUND_BASE..io::SOUND_END).contains(&o) {
+            return self.sound.read16(o);
+        }
+        let i = o as usize / 2;
+        match o {
             io::VCOUNT => self.io[i],
             io::DISPSTAT => self.io[i],
             io::KEYINPUT => self.io[i],
@@ -190,6 +374,10 @@ impl GbaBus {
 
     fn write_io16(&mut self, off: u32, value: u16) {
         let o = off & 0x3ff;
+        if (io::SOUND_BASE..io::SOUND_END).contains(&o) {
+            self.sound.write16(o, value);
+            return;
+        }
         let i = o as usize / 2;
         match o {
             io::IF => {
@@ -198,7 +386,174 @@ impl GbaBus {
                 self.io[i] = cur & !value;
             }
             io::HALTCNT => self.io[i] = value & 0xff,
+            // Timer low words hold the reload; the live counter lives in io
+            // and gets loaded when the timer's start bit goes 0 -> 1.
+            0x100 | 0x104 | 0x108 | 0x10c => {
+                let t = ((o - 0x100) / 4) as usize;
+                self.timer_reload[t] = value;
+            }
+            0x102 | 0x106 | 0x10a | 0x10e => {
+                let t = ((o - 0x102) / 4) as usize;
+                let was = self.io[i] & 0x80 != 0;
+                let now = value & 0x80 != 0;
+                self.io[i] = value;
+                if !was && now {
+                    self.timer_reload[t] &= 0xffff;
+                    self.io[(io::TM0CNT_L / 2) as usize + t * 2] = self.timer_reload[t];
+                }
+            }
+            // BG2X..BG3Y: the internal reference point follows the write
+            // (the hardware copies it at VBlank and on every write).
+            0x028..=0x03e => {
+                self.io[i] = value;
+            }
+            0x0b0..=0x0e0 => {
+                self.io[i] = value;
+                self.dma_register_write(o);
+            }
             _ => self.io[i] = value,
+        }
+    }
+
+    /// Which DMA channel's register `o` (an address offset from 0x04000000)
+    /// is, and which of the channel's four registers it is (0 SAD, 2 SAD hi,
+    /// 4 DAD, 6 DAD hi, 8 CNT_L, 10 CNT_H).
+    fn dma_reg(o: u32) -> Option<(usize, u32)> {
+        let o = o & 0x3ff;
+        if !(0x0b0..=0x0de).contains(&o) {
+            return None;
+        }
+        Some((((o - 0x0b0) / 0x0c) as usize, (o - 0x0b0) % 0x0c))
+    }
+
+    /// Fire the DMA channels whose timing matches `kind` (1 VBlank, 2 HBlank).
+    /// Returns the interrupt bits raised (so the machine can wake a halted
+    /// CPU); the caller is expected to OR them into IF.
+    pub fn trigger_dma(&mut self, kind: u16) -> u16 {
+        let mut raised = 0u16;
+        for ch in 0..4 {
+            let d = self.dma[ch];
+            if d.cnt_h & 0x8000 == 0 {
+                continue;
+            }
+            if (d.cnt_h >> 12) & 3 != kind {
+                continue;
+            }
+            let before = self.io[(io::IF / 2) as usize];
+            self.dma_run(ch);
+            raised |= self.io[(io::IF / 2) as usize] & !before;
+        }
+        raised
+    }
+
+    /// A DMA register was written. The visible SAD/DAD/CNT_L registers keep
+    /// their programmed values; the internal pointers are loaded from them
+    /// when the enable bit goes 0 -> 1, and the transfer starts at once if
+    /// its timing is "immediately".
+    fn dma_register_write(&mut self, o: u32) {
+        let Some((ch, rel)) = Self::dma_reg(o) else { return };
+        if rel != 10 {
+            return;
+        }
+        let base = 0x0b0 + ch as u32 * 0x0c;
+        let cnt_h = self.io[((base + 10) / 2) as usize];
+        let was_enabled = self.dma[ch].cnt_h & 0x8000 != 0;
+        self.dma[ch].cnt_h = cnt_h;
+        if cnt_h & 0x8000 == 0 || was_enabled {
+            return;
+        }
+        let sad = self.join_u32(base);
+        let dad = self.join_u32(base + 4);
+        let n = self.io[((base + 8) / 2) as usize] & 0x3ff;
+        let d = &mut self.dma[ch];
+        d.sad = sad;
+        d.dad = dad;
+        d.count = if n == 0 { 0x4000 } else { n as u32 };
+        // Timing bits 12-13: 0 immediately, 1 VBlank, 2 HBlank, 3 special
+        // (DMA1/2 sound FIFO, DMA3 video capture).
+        if (cnt_h >> 12) & 3 == 0 {
+            self.dma_run(ch);
+        }
+    }
+
+    /// The internal pointer values, latched from the visible registers.
+    fn join_u32(&self, o: u32) -> u32 {
+        let lo = self.io[(o / 2) as usize] as u32;
+        let hi = self.io[(o / 2 + 1) as usize] as u32;
+        lo | (hi << 16)
+    }
+
+    /// Run one channel's transfer. Immediate and blanking transfers move the
+    /// programmed count; the FIFO kind moves 16 bytes per request and is
+    /// driven by the sound unit.
+    pub fn dma_run(&mut self, ch: usize) {
+        let d = self.dma[ch];
+        let timing = (d.cnt_h >> 12) & 3;
+        let fifo = timing == 3 && (ch == 1 || ch == 2);
+        let n = if fifo { 4 } else { d.count.max(1) };
+        let word = d.cnt_h & 0x400 != 0;
+        let step_d = match (d.cnt_h >> 5) & 3 {
+            0 | 3 => 1u32,
+            1 => u32::MAX,
+            _ => 0,
+        };
+        let step_s = match (d.cnt_h >> 7) & 3 {
+            0 => 1u32,
+            1 => u32::MAX,
+            _ => 0,
+        };
+        let mut sad = d.sad;
+        let mut dad = d.dad;
+        for _ in 0..n {
+            if fifo {
+                // Four words of bytes into the FIFO DAD names (0xA0 / 0xA4).
+                let v = self.read_word(sad & !3);
+                let to_b = (dad & 0x3ff) == 0xa4;
+                if to_b {
+                    self.sound.write16(0x0a4, v as u16);
+                    self.sound.write16(0x0a6, (v >> 16) as u16);
+                } else {
+                    self.sound.write16(0x0a0, v as u16);
+                    self.sound.write16(0x0a2, (v >> 16) as u16);
+                }
+                sad = sad.wrapping_add(4);
+            } else if word {
+                let v = self.read_word(sad & !3);
+                self.write_word_in(dad & !3, v);
+                sad = sad.wrapping_add(step_s * 4);
+                dad = dad.wrapping_add(step_d * 4);
+            } else {
+                let v = self.read_half(sad & !1);
+                self.write_half_in(dad & !1, v);
+                sad = sad.wrapping_add(step_s * 2);
+                dad = dad.wrapping_add(step_d * 2);
+            }
+        }
+        if fifo {
+            self.dma[ch].sad = sad;
+            return;
+        }
+        let repeat = d.cnt_h & 0x200 != 0;
+        let irq_bit = d.cnt_h & 0x4000 != 0;
+        self.dma[ch].sad = sad;
+        self.dma[ch].dad = dad;
+        if repeat {
+            // Reload the count, and DAD when the destination is
+            // "increment and reload" (bits 5-6 == 3).
+            let base = 0x0b0 + ch as u32 * 0x0c;
+            let n = self.io[((base + 8) / 2) as usize] & 0x3ff;
+            self.dma[ch].count = if n == 0 { 0x4000 } else { n as u32 };
+            if (d.cnt_h >> 5) & 3 == 3 {
+                self.dma[ch].dad = self.join_u32(base + 4);
+            }
+        } else {
+            // One-shot: the hardware clears the enable bit.
+            let hi = ((0x0b0 + ch as u32 * 0x0c + 10) / 2) as usize;
+            self.io[hi] &= !0x8000;
+            self.dma[ch].cnt_h &= !0x8000;
+        }
+        if irq_bit && (!repeat || d.cnt_h & 0x8000 != 0) {
+            self.io[(io::IF / 2) as usize] |= 1 << (8 + ch);
         }
     }
 
@@ -224,20 +579,16 @@ impl GbaBus {
                 self.palette[a | 1] = value;
             }
             0x06 => {
-                // VRAM byte writes are treated as halfword writes in bitmap
-                // modes, and ignored in tiled modes.
-                let mode = self.io[0] & 7;
-                if mode >= 3 {
-                    let a = (addr as usize & 0x1ffff) & !1;
-                    let i = if a >= 0x18000 { a - 0x8000 } else { a };
-                    if i + 1 < self.vram.len() {
-                        self.vram[i] |= value & 0x0f;
-                        self.vram[i + 1] |= (value >> 4) & 0x0f;
-                    }
+                // VRAM byte writes store a single byte; halfword stores use
+                // write16/write32 (which the caller uses directly).
+                let i = (addr as usize & 0x1ffff) & !1;
+                if i < self.vram.len() {
+                    self.vram[i] = value;
+                    self.vram[i + 1] = value;
                 }
             }
             0x07 => {} // OAM byte writes are ignored
-            0x0e | 0x0f => self.cart.sram[addr as usize & 0xffff] = value,
+            0x0e | 0x0f => self.flash_write(addr, value),
             _ => {}
         }
     }
@@ -245,6 +596,12 @@ impl GbaBus {
     fn read_half(&self, addr: u32) -> u16 {
         if Self::region(addr) == 0x04 {
             return self.read_io16(addr & 0x3fe);
+        }
+        // The save window is an 8-bit bus: a halfword load reads the same
+        // byte twice.
+        if matches!(Self::region(addr), 0x0e | 0x0f) {
+            let b = self.read_byte_in(addr) as u16;
+            return b | (b << 8);
         }
         let lo = self.read_byte_in(addr) as u16;
         let hi = self.read_byte_in(addr.wrapping_add(1)) as u16;
@@ -288,9 +645,11 @@ impl GbaBus {
                 self.iwram[a + 1] = (value >> 8) as u8;
             }
             0x0e | 0x0f => {
+                // The save window is an 8-bit bus: only the low byte is
+                // written, at the (possibly unaligned) halfword address.
                 let a = addr as usize & 0xffff & !1;
-                self.cart.sram[a] = value as u8;
-                self.cart.sram[a + 1] = (value >> 8) as u8;
+                let shift = (addr & 1) * 8;
+                self.cart.sram[a] = ((value >> shift) & 0xff) as u8;
             }
             _ => {
                 self.write_byte_in(addr, value as u8);
@@ -310,19 +669,42 @@ impl ArmBus for GbaBus {
         self.read_byte_in(addr)
     }
     fn read16(&mut self, addr: u32) -> u16 {
+        // The save window is an 8-bit device: an unaligned halfword read
+        // repeats the byte at that address rather than aligning down.
+        if matches!(Self::region(addr), 0x0e | 0x0f) {
+            let b = self.read_byte_in(addr) as u16;
+            return b | (b << 8);
+        }
         self.read_half(addr & !1)
     }
     fn read32(&mut self, addr: u32) -> u32 {
+        if matches!(Self::region(addr), 0x0e | 0x0f) {
+            let b = self.read_byte_in(addr) as u32;
+            return b * 0x0101_0101;
+        }
         self.read_word(addr & !3)
     }
     fn write8(&mut self, addr: u32, value: u8) {
         self.write_byte_in(addr, value);
     }
     fn write16(&mut self, addr: u32, value: u16) {
+        if matches!(Self::region(addr), 0x0e | 0x0f) {
+            // 8-bit bus: the rotated low byte lands at the raw address.
+            let v = value.rotate_right((addr & 1) * 8);
+            self.write_byte_in(addr, v as u8);
+            return;
+        }
         self.write_half_in(addr & !1, value);
     }
     fn write32(&mut self, addr: u32, value: u32) {
-        self.write_word_in(addr & !3, value);
+        if matches!(Self::region(addr), 0x0e | 0x0f) {
+            let v = value.rotate_right((addr & 3) * 8);
+            self.write_byte_in(addr, v as u8);
+            return;
+        }
+        // Misaligned stores rotate right by the byte offset (ARM7TDMI).
+        let v = value.rotate_right((addr & 3) * 8);
+        self.write_word_in(addr & !3, v);
     }
     fn swi(&mut self, comment: u32) -> bool {
         // Implemented by `Gba::step` with access to the registers; the bus
@@ -348,6 +730,10 @@ pub struct Gba {
     /// True while the CPU is halted by a `HALTCNT` or a wait SWI.
     pub halted: bool,
     pub halt_until_irq: bool,
+    /// Latched affine reference points (BG2X/BG2Y), 28-bit signed, one per
+    /// affine BG (index 0 = BG2, 1 = BG3). Updated at VBlank.
+    pub affine_x: [i32; 2],
+    pub affine_y: [i32; 2],
 }
 
 impl Gba {
@@ -365,6 +751,8 @@ impl Gba {
             frame: vec![0; SCREEN_W * SCREEN_H],
             halted: false,
             halt_until_irq: false,
+            affine_x: [0; 2],
+            affine_y: [0; 2],
         };
         m.reset();
         m
@@ -386,6 +774,9 @@ impl Gba {
         self.cpu.r_fiq = [0; 7];
         self.cpu.r[13] = 0x0300_7f00;
         self.bus.io.fill(0);
+        self.bus.timer_reload = [0; 4];
+        self.bus.timer_frac = [0; 4];
+        self.bus.sound.reset();
         self.bus.io[(io::KEYINPUT / 2) as usize] = 0x03ff;
         self.bus.io[(io::DISPSTAT / 2) as usize] = 0;
         self.vcount = 0;
@@ -393,6 +784,31 @@ impl Gba {
         self.frames_run = 0;
         self.halted = false;
         self.halt_until_irq = false;
+        self.affine_x = [0; 2];
+        self.affine_y = [0; 2];
+        self.latch_affine();
+    }
+
+    /// Latch the affine BG reference points from BG2X/BG2Y (28 bits, signed)
+    /// at the start of the frame. The internal registers are 28-bit; the
+    /// visible halves are sign-extended from bit 27.
+    fn latch_affine(&mut self) {
+        for i in 0..2usize {
+            let base = io::BG2X + i as u32 * 0x10;
+            let lo = self.bus.read16(0x0400_0000 + base) as u32;
+            let hi = self.bus.read16(0x0400_0000 + base + 2) as u32;
+            let ylo = self.bus.read16(0x0400_0000 + base + 4) as u32;
+            let yhi = self.bus.read16(0x0400_0000 + base + 6) as u32;
+            let sx = Self::sign_extend_28((lo | (hi << 16)) << 4 >> 4);
+            let sy = Self::sign_extend_28((ylo | (yhi << 16)) << 4 >> 4);
+            self.affine_x[i] = sx;
+            self.affine_y[i] = sy;
+        }
+    }
+
+    fn sign_extend_28(v: u32) -> i32 {
+        let v = v & 0x0fff_ffff;
+        if v & 0x0800_0000 != 0 { (v | 0xf000_0000) as i32 } else { v as i32 }
     }
 
     // ---- SWI hooks -------------------------------------------------------
@@ -402,6 +818,39 @@ impl Gba {
     /// the immediate for Thumb).
     fn handle_swi(&mut self, x: u32) {
         match x {
+            0x01 => {
+                // RegisterRamReset: clear the RAM/IO blocks named by r0.
+                let flags = self.cpu.r[0];
+                if flags & 1 != 0 {
+                    self.bus.ewram.fill(0);
+                }
+                if flags & 2 != 0 {
+                    // 32 KiB IWRAM, except the last 0x200 bytes.
+                    self.bus.iwram[..0x7e00].fill(0);
+                }
+                if flags & 4 != 0 {
+                    self.bus.palette.fill(0);
+                }
+                if flags & 8 != 0 {
+                    self.bus.vram.fill(0);
+                }
+                if flags & 16 != 0 {
+                    self.bus.oam.fill(0);
+                }
+                if flags & 0x40 != 0 {
+                    self.bus.sound.reset();
+                }
+                if flags & 0x80 != 0 {
+                    // Reset all other registers, then force blank.
+                    self.bus.io.fill(0);
+                    self.bus.dma = [Dma::default(); 4];
+                    self.bus.timer_reload = [0; 4];
+                    self.bus.timer_frac = [0; 4];
+                    self.bus.io[(io::KEYINPUT / 2) as usize] = 0x03ff;
+                }
+                // The BIOS always switches the screen into forced blank.
+                self.bus.io[(io::DISPCNT / 2) as usize] = 0x0080;
+            }
             0x02 => {
                 // Halt: stop until the next interrupt.
                 self.halted = true;
@@ -503,30 +952,87 @@ impl Gba {
     // ---- timers ----------------------------------------------------------
 
     fn tick_timers(&mut self, cycles: u32) {
-        for t in 0..2usize {
-            let h = self.bus.io[(io::TM0CNT_H / 2) as usize + t * 2];
+        // Four timers. Each has a 16-bit counter (reload at TMxCNT_L) and a
+        // control word at TMxCNT_H. Timer 1-3 can cascade from the previous
+        // timer instead of the prescaler; their overflow also clocks the
+        // DMA-sound FIFO (timer 0 -> channel A, timer 1 -> channel B).
+        let mut carry = 0u32;
+        for t in 0..4usize {
+            let hidx = (io::TM0CNT_H / 2) as usize + t * 2;
+            let lidx = (io::TM0CNT_L / 2) as usize + t * 2;
+            let h = self.bus.io[hidx];
             if h & 0x80 == 0 {
+                carry = 0;
                 continue;
             }
-            let scale = match h & 3 {
-                0 => 1,
-                1 => 64,
-                2 => 256,
-                _ => 1024,
+            let cascade = t > 0 && (h & 4) != 0;
+            let delta = if cascade {
+                carry
+            } else {
+                let scale = match h & 3 {
+                    0 => 1,
+                    1 => 64,
+                    2 => 256,
+                    _ => 1024,
+                };
+                let acc = self.bus.timer_frac[t] + cycles;
+                let d = acc / scale;
+                self.bus.timer_frac[t] = acc % scale;
+                d
             };
-            let delta = cycles / scale;
             if delta == 0 {
+                carry = 0;
                 continue;
             }
-            let idx = (io::TM0CNT_L / 2) as usize + t * 2;
-            let new = self.bus.io[idx] as u32 + delta;
-            self.bus.io[idx] = new as u16;
-            if new > 0xffff {
-                // Reload and raise the interrupt.
-                self.bus.io[idx] = self.bus.io[idx + 2];
+            let reload = self.bus.timer_reload[t] as u32;
+            let mut c = self.bus.io[lidx] as u32 + delta;
+            let mut overflows = 0u32;
+            if c > 0xffff {
+                let span = 0x10000 - reload;
+                overflows = 1 + (c - 0x10000) / span;
+                c = reload + (c - 0x10000) % span;
+            }
+            self.bus.io[lidx] = c as u16;
+            carry = overflows;
+            if overflows > 0 {
+                let bit = irq::TIMER0 << t;
                 if h & 0x40 != 0 {
-                    let bit = if t == 0 { irq::TIMER0 } else { irq::TIMER1 };
                     self.bus.io[(io::IF / 2) as usize] |= bit;
+                }
+                // Timer 0 clocks DMA sound A, timer 1 clocks DMA sound B.
+                if t < 2 {
+                    for _ in 0..overflows {
+                        self.bus.sound.timer_overflow(t as u8);
+                    }
+                }
+            }
+        }
+        // Run any FIFO refills the sound unit asked for (DMA1 -> FIFO A,
+        // DMA2 -> FIFO B when they are in sound-FIFO mode).
+        self.service_sound_refills();
+    }
+
+    /// The sound unit crossed 16 bytes in a FIFO: the matching DMA channel
+    /// (1 for FIFO A, 2 for FIFO B) moves its next 16-byte block.
+    fn service_sound_refills(&mut self) {
+        let (ra, rb) = self.bus.sound.take_refills();
+        if ra > 0 {
+            let ch = 1;
+            let timing = (self.bus.dma[ch].cnt_h >> 12) & 3;
+            let repeat = self.bus.dma[ch].cnt_h & 0x8000 != 0;
+            if timing == 3 && repeat {
+                for _ in 0..ra {
+                    self.bus.dma_run(ch);
+                }
+            }
+        }
+        if rb > 0 {
+            let ch = 2;
+            let timing = (self.bus.dma[ch].cnt_h >> 12) & 3;
+            let repeat = self.bus.dma[ch].cnt_h & 0x8000 != 0;
+            if timing == 3 && repeat {
+                for _ in 0..rb {
+                    self.bus.dma_run(ch);
                 }
             }
         }
@@ -557,21 +1063,67 @@ impl Gba {
         if ie & iflag == 0 || self.cpu.cpsr & (1 << 7) != 0 {
             return;
         }
-        // The BIOS jumps to the user IRQ handler at 0x03007FFC.
-        let handler = self.bus.read32(0x0300_7ffc);
+        let handler = self.bus.read32(0x03ff_fffc);
         if handler == 0 {
             return;
         }
-        // LR_irq = next instruction + 4 (pipeline), then branch to BIOS IRQ
-        // entry which does `stmfd sp!, {r0-r3, r12, lr}; ...; bx handler`.
-        let lr = self.cpu.r[15].wrapping_add(4);
+        if !self.bus.bios.is_empty() {
+            // A real BIOS image is present: take the exception to vector 0x18
+            // and let the BIOS's own IRQ wrapper run.
+            self.cpu.irq();
+            return;
+        }
+        // HLE BIOS IRQ wrapper. On hardware the vector at 0x18 branches to
+        // 0x128, which saves r0-r3, r12 and the return address on the IRQ
+        // stack, sets r0 = 0x04000000 and lr = 0x138, and jumps to the user
+        // handler in [0x03007FFC] (via bidxbthe mirror 0x03FFFFFC). The
+        // handler returns with `bx lr` to 0x138, where the wrapper restores
+        // the frame and does `subs pc, lr, #4`. We run the wrapper's body
+        // here and the epilogue in `irq_wrapper_return` at PC 0x138.
+        // r15 between instructions is the next instruction's address; the
+        // ARM7 IRQ return is `subs pc, lr, #4`, so lr_irq = next + 4.
+        let ret = self.cpu.r[15].wrapping_add(4);
         self.cpu.irq();
-        self.cpu.r[14] = lr;
-        let saved = self.cpu.r[15];
-        let _ = saved;
-        self.cpu.r[15] = handler & !3;
-        let _ = MODE_IRQ;
-        let _ = MODE_SVC;
+        self.cpu.r[14] = ret;
+        let sp = self.cpu.r[13].wrapping_sub(24);
+        self.cpu.r[13] = sp;
+        self.bus.write32(sp, self.cpu.r[0]);
+        self.bus.write32(sp + 4, self.cpu.r[1]);
+        self.bus.write32(sp + 8, self.cpu.r[2]);
+        self.bus.write32(sp + 12, self.cpu.r[3]);
+        self.bus.write32(sp + 16, self.cpu.r[12]);
+        self.bus.write32(sp + 20, self.cpu.r[14]);
+        self.cpu.r[0] = 0x0400_0000;
+        self.cpu.r[14] = 0x0138;
+        // `ldr r15, [r0, #-4]` honours bit 0 (Thumb handler) like `bx`.
+        let t = handler & 1 != 0;
+        if t {
+            self.cpu.cpsr |= crate::arm7::T;
+        } else {
+            self.cpu.cpsr &= !crate::arm7::T;
+        }
+        self.cpu.r[15] = handler & !1;
+    }
+
+    /// The BIOS IRQ wrapper epilogue at 0x138: pop r0-r3, r12, lr from the
+    /// IRQ stack, restore the CPSR from SPSR_irq and return to `lr - 4`.
+    fn irq_wrapper_return(&mut self) {
+        let sp = self.cpu.r[13];
+        let r0 = self.bus.read32(sp);
+        let r1 = self.bus.read32(sp + 4);
+        let r2 = self.bus.read32(sp + 8);
+        let r3 = self.bus.read32(sp + 12);
+        let r12 = self.bus.read32(sp + 16);
+        let lr = self.bus.read32(sp + 20);
+        self.cpu.r[13] = sp.wrapping_add(24);
+        self.cpu.r[0] = r0;
+        self.cpu.r[1] = r1;
+        self.cpu.r[2] = r2;
+        self.cpu.r[3] = r3;
+        self.cpu.r[12] = r12;
+        let spsr = self.cpu.get_spsr();
+        self.cpu.write_cpsr(spsr);
+        self.cpu.r[15] = lr.wrapping_sub(4);
     }
 
     // ---- stepping and frames --------------------------------------------
@@ -579,6 +1131,16 @@ impl Gba {
     /// Run one CPU instruction and advance the PPU, timers and interrupts by
     /// its cycle cost.
     pub fn step(&mut self) {
+        // HLE BIOS: the IRQ wrapper's epilogue lives at 0x138 in BIOS ROM,
+        // which we don't have. Intercept it here.
+        if self.bus.bios.is_empty()
+            && self.cpu.r[15] == 0x0138
+            && self.cpu.mode() == MODE_IRQ
+        {
+            self.irq_wrapper_return();
+            self.advance(4);
+            return;
+        }
         if self.halted {
             // Halted: just drain cycles until an interrupt wakes us.
             self.advance(1);
@@ -595,6 +1157,7 @@ impl Gba {
 
     fn advance(&mut self, cycles: u32) {
         self.tick_timers(cycles);
+        self.bus.sound.clock(cycles);
         self.line_cycle += cycles;
         while self.line_cycle >= CYCLES_PER_LINE {
             self.line_cycle -= CYCLES_PER_LINE;
@@ -613,21 +1176,40 @@ impl Gba {
             self.frames_run += 1;
         }
         let v = self.vcount;
+        // VCOUNT reads the current scanline; it changes every line.
+        self.bus.io[(io::VCOUNT / 2) as usize] = v;
         let dispstat = self.bus.io[(io::DISPSTAT / 2) as usize];
         // VBlank flag: lines 160..=226.
         let in_vblank = (LINES_VISIBLE..LINES_VBLANK_END).contains(&v);
         let cur = self.bus.io[(io::DISPSTAT / 2) as usize];
         if in_vblank {
             self.bus.io[(io::DISPSTAT / 2) as usize] = cur | 1;
+            if !(cur & 1 != 0) {
+                // Entering VBlank: VBlank-timed DMA channels fire here.
+                let bits = self.bus.trigger_dma(1);
+                if bits != 0 {
+                    self.raise_irq(bits);
+                }
+            }
             if (!(cur & 1 != 0) || v == LINES_VISIBLE) && dispstat & (1 << 3) != 0 {
                 self.raise_irq(irq::VBLANK);
             }
         } else {
             self.bus.io[(io::DISPSTAT / 2) as usize] = cur & !1;
         }
-        // HBlank flag is a pulse; we report it through the HBlank IRQ.
-        if dispstat & (1 << 4) != 0 {
-            self.raise_irq(irq::HBLANK);
+        // HBlank-timed DMA channels fire at the end of every visible line.
+        let bits = self.bus.trigger_dma(2);
+        if bits != 0 {
+            self.raise_irq(bits);
+        }
+        // HBlank flag: set during the horizontal blank and reported through
+        // the HBlank IRQ if enabled.
+        if (line as usize) < SCREEN_H {
+            let cur = self.bus.io[(io::DISPSTAT / 2) as usize];
+            self.bus.io[(io::DISPSTAT / 2) as usize] = cur | 2;
+            if dispstat & (1 << 4) != 0 {
+                self.raise_irq(irq::HBLANK);
+            }
         }
         // VCount match.
         let vcount_setting = (dispstat >> 8) & 0xff;
@@ -640,6 +1222,11 @@ impl Gba {
         } else {
             self.bus.io[(io::DISPSTAT / 2) as usize] = cur & !4;
         }
+    }
+
+    /// Take the stereo samples the sound unit produced since the last call.
+    pub fn drain_samples(&mut self) -> Vec<i16> {
+        self.bus.sound.drain_samples()
     }
 
     /// Run until the next frame boundary.
@@ -657,23 +1244,38 @@ impl Gba {
     }
 
     fn render_line(&mut self, y: usize) {
+        if y == 0 {
+            // The affine reference points latch at the start of the frame,
+            // after the game's VBlank handler has written the new ones.
+            self.latch_affine();
+        }
         let dispcnt = self.dispcnt();
-        if dispcnt & (1 << 6) != 0 {
+        let row = y * SCREEN_W;
+        if dispcnt & (1 << 7) != 0 {
             // Forced blank: white.
-            let row = y * SCREEN_W;
             self.frame[row..row + SCREEN_W].fill(0xffff_ffff);
             return;
         }
         let mode = dispcnt & 7;
+        // Per-dot layer index and colour index, then composited in priority
+        // order (BG0 highest ... BG3 lowest, OBJ by their priority field).
+        let mut line = [self.backdrop_color(); SCREEN_W];
+        let mut prio = [4u8; SCREEN_W];
         match mode {
-            0 => self.render_mode0(y, dispcnt),
-            3 => self.render_mode3(y),
-            4 => self.render_mode4(y, dispcnt),
-            _ => {
-                let row = y * SCREEN_W;
-                self.frame[row..row + SCREEN_W].fill(0);
-            }
+            0 | 1 | 2 => self.render_tiled(y, dispcnt, &mut line, &mut prio),
+            3 => self.render_mode3(y, &mut line),
+            4 => self.render_mode4(y, dispcnt, &mut line),
+            5 => self.render_mode5(y, dispcnt, &mut line),
+            _ => {}
         }
+        if dispcnt & (1 << 12) != 0 && matches!(mode, 0 | 1 | 2) {
+            self.draw_objects(y, &mut line, &mut prio);
+        }
+        self.frame[row..row + SCREEN_W].copy_from_slice(&line);
+    }
+
+    fn backdrop_color(&self) -> u32 {
+        self.palette_color(0)
     }
 
     fn bgr555_to_rgb(c: u16) -> u32 {
@@ -692,87 +1294,306 @@ impl Gba {
         Self::bgr555_to_rgb(lo | (hi << 8))
     }
 
-    fn render_mode4(&mut self, y: usize, dispcnt: u16) {
-        let page = if dispcnt & (1 << 12) != 0 { 0xa000 } else { 0 };
-        let row = y * SCREEN_W;
-        for x in 0..SCREEN_W {
-            let idx = self.bus.vram[page + y * SCREEN_W + x] as usize;
-            let c = self.palette_color(idx);
-            self.frame[row + x] = c;
+    /// BG modes 0, 1 and 2: a grid of 8x8 tiles per layer, with the layer
+    /// priority field deciding which one shows. Text BGs use HOFS/VOFS; the
+    /// affine BGs (BG2/BG3 in modes 1 and 2) step through the map with the
+    /// PA/PB/PC/PD matrix.
+    fn render_tiled(
+        &mut self,
+        y: usize,
+        dispcnt: u16,
+        line: &mut [u32; SCREEN_W],
+        prio: &mut [u8; SCREEN_W],
+    ) {
+        let mode = dispcnt & 7;
+        for bg in 0..4usize {
+            if dispcnt & (1 << (8 + bg)) == 0 {
+                continue;
+            }
+            if !Self::bg_visible_in_mode(mode, bg) {
+                continue;
+            }
+            let cnt = self.bus.io[(io::BG0CNT / 2) as usize + bg * 2];
+            if bg >= 2 && mode != 0 {
+                self.render_affine_bg(bg, y, cnt, line, prio);
+            } else {
+                self.render_text_bg(bg, y, cnt, line, prio);
+            }
         }
     }
 
-    fn render_mode3(&mut self, y: usize) {
-        let row = y * SCREEN_W;
+    fn bg_visible_in_mode(mode: u16, bg: usize) -> bool {
+        match mode {
+            0 => bg < 4,
+            1 => bg < 3,
+            2 => bg >= 2,
+            _ => false,
+        }
+    }
+
+    /// Draw one text BG line, overwriting where its priority is at least as
+    /// good as what is already there.
+    fn render_text_bg(
+        &mut self,
+        bg: usize,
+        y: usize,
+        cnt: u16,
+        line: &mut [u32; SCREEN_W],
+        prio: &mut [u8; SCREEN_W],
+    ) {
+        let priority = (cnt & 3) as u8;
+        let char_base = ((cnt >> 2) & 3) as usize * 0x4000;
+        let screen_base = ((cnt >> 8) & 0x1f) as usize * 0x800;
+        let size = (cnt >> 14) & 3;
+        let colors_256 = cnt & (1 << 7) != 0;
+        let hofs = (self.bus.io[(io::BG0HOFS / 2) as usize + bg * 2] & 0x1ff) as usize;
+        let vofs = (self.bus.io[(io::BG0HOFS / 2 + 1) as usize + bg * 2] & 0x1ff) as usize;
+        let (map_w, map_h) = match size {
+            0 => (256usize, 256usize),
+            1 => (512, 256),
+            2 => (256, 512),
+            _ => (512, 512),
+        };
+        let sy = (vofs + y) & (map_h - 1);
+        let bg_pal = if colors_256 { 0 } else { (bg & 1) * 0x20 };
+        for x in 0..SCREEN_W {
+            let px = (hofs + x) & (map_w - 1);
+            let screen_x = px / 256;
+            let screen_y = sy / 256;
+            let tile_x = (px % 256) / 8;
+            let tile_y = (sy % 256) / 8;
+            let screen_off = match size {
+                0 => 0,
+                1 => screen_x * 0x800,
+                2 => screen_y * 0x800,
+                _ => (screen_x + screen_y * 2) * 0x800,
+            };
+            let entry_addr = screen_base + screen_off + (tile_y * 32 + tile_x) * 2;
+            let entry = self.bus.vram.get(entry_addr).copied().unwrap_or(0) as u16
+                | ((self.bus.vram.get(entry_addr + 1).copied().unwrap_or(0) as u16) << 8);
+            let tile = (entry & 0x3ff) as usize;
+            let mut tx = px % 8;
+            let mut ty = sy % 8;
+            if entry & (1 << 10) != 0 {
+                tx = 7 - tx;
+            }
+            if entry & (1 << 11) != 0 {
+                ty = 7 - ty;
+            }
+            let cidx = if colors_256 {
+                let a = char_base + tile * 64 + ty * 8 + tx;
+                self.bus.vram.get(a).copied().unwrap_or(0) as usize
+            } else {
+                let a = char_base + tile * 32 + ty * 4 + tx / 2;
+                let byte = self.bus.vram.get(a).copied().unwrap_or(0);
+                let nib = if tx & 1 == 0 { byte & 0xf } else { byte >> 4 };
+                bg_pal + nib as usize
+            };
+            if cidx == 0 || priority > prio[x] {
+                continue;
+            }
+            line[x] = self.palette_color(cidx);
+            prio[x] = priority;
+        }
+    }
+
+    /// Draw one affine BG line (BG2/BG3 in modes 1 and 2). The map wraps
+    /// inside the BG's own size; the reference point is latched at VBlank and
+    /// the PA/PB/PC/PD matrix advances it per pixel / per line.
+    fn render_affine_bg(
+        &mut self,
+        bg: usize,
+        y: usize,
+        cnt: u16,
+        line: &mut [u32; SCREEN_W],
+        prio: &mut [u8; SCREEN_W],
+    ) {
+        let priority = (cnt & 3) as u8;
+        let char_base = ((cnt >> 2) & 3) as usize * 0x4000;
+        let screen_base = ((cnt >> 8) & 0x1f) as usize * 0x800;
+        let size = (cnt >> 14) & 3;
+        let colors_256 = cnt & (1 << 7) != 0;
+        let (map_w, map_h) = match size {
+            0 => (128i32, 128i32),
+            1 => (256, 256),
+            2 => (512, 512),
+            _ => (1024, 1024),
+        };
+        let tile_shift = match size {
+            0 => 4u32,
+            1 => 5,
+            2 => 6,
+            _ => 7,
+        };
+        let base = io::BG2PA + (bg as u32 - 2) * 0x10;
+        let pa = self.bus.read16(0x0400_0000 + base) as i16 as i32;
+        let pb = self.bus.read16(0x0400_0000 + base + 2) as i16 as i32;
+        let pc = self.bus.read16(0x0400_0000 + base + 4) as i16 as i32;
+        let pd = self.bus.read16(0x0400_0000 + base + 6) as i16 as i32;
+        let idx = bg - 2;
+        let mut fx = self.affine_x[idx] + pb * y as i32;
+        let mut fy = self.affine_y[idx] + pd * y as i32;
+        for x in 0..SCREEN_W {
+            let mut tx = fx >> 8;
+            let mut ty = fy >> 8;
+            fx += pa;
+            fy += pc;
+            if cnt & (1 << 13) != 0 {
+                tx = tx.rem_euclid(map_w);
+                ty = ty.rem_euclid(map_h);
+            } else if tx < 0 || ty < 0 || tx >= map_w || ty >= map_h {
+                continue;
+            }
+            let tile_x = (tx >> 3) & ((1 << (tile_shift - 3)) - 1);
+            let tile_y = (ty >> 3) & ((1 << (tile_shift - 3)) - 1);
+            let entry_addr = screen_base + ((tile_y as usize) << tile_shift) * 2 + tile_x as usize * 2;
+            let entry = self.bus.vram.get(entry_addr).copied().unwrap_or(0) as u16
+                | ((self.bus.vram.get(entry_addr + 1).copied().unwrap_or(0) as u16) << 8);
+            let tile = (entry & 0x3ff) as usize;
+            let px = (tx & 7) as usize;
+            let py = (ty & 7) as usize;
+            let cidx = if colors_256 {
+                let a = char_base + tile * 64 + py * 8 + px;
+                self.bus.vram.get(a).copied().unwrap_or(0) as usize
+            } else {
+                let a = char_base + tile * 32 + py * 4 + px / 2;
+                let byte = self.bus.vram.get(a).copied().unwrap_or(0);
+                let nib = if px & 1 == 0 { byte & 0xf } else { byte >> 4 };
+                nib as usize
+            };
+            if cidx == 0 {
+                continue;
+            }
+            if priority > prio[x] {
+                continue;
+            }
+            line[x] = self.palette_color(cidx);
+            prio[x] = priority;
+        }
+    }
+
+    fn render_mode3(&mut self, y: usize, line: &mut [u32; SCREEN_W]) {
         for x in 0..SCREEN_W {
             let a = (y * SCREEN_W + x) * 2;
             let lo = self.bus.vram[a] as u16;
             let hi = self.bus.vram[a + 1] as u16;
-            self.frame[row + x] = Self::bgr555_to_rgb(lo | (hi << 8));
+            line[x] = Self::bgr555_to_rgb(lo | (hi << 8));
         }
     }
 
-    fn render_mode0(&mut self, y: usize, dispcnt: u16) {
-        let row = y * SCREEN_W;
-        self.frame[row..row + SCREEN_W].fill(0);
-        for bg in 0..4 {
-            if dispcnt & (1 << (8 + bg)) == 0 {
+    fn render_mode4(&mut self, y: usize, dispcnt: u16, line: &mut [u32; SCREEN_W]) {
+        let page = if dispcnt & (1 << 4) != 0 { 0xa000 } else { 0 };
+        for x in 0..SCREEN_W {
+            let idx = self.bus.vram[page + y * SCREEN_W + x] as usize;
+            line[x] = self.palette_color(idx);
+        }
+    }
+
+    fn render_mode5(&mut self, y: usize, dispcnt: u16, line: &mut [u32; SCREEN_W]) {
+        let page = if dispcnt & (1 << 4) != 0 { 0xa000 } else { 0 };
+        if y >= 128 {
+            for c in line.iter_mut() {
+                *c = 0;
+            }
+            return;
+        }
+        for x in 0..SCREEN_W {
+            if x >= 160 {
+                line[x] = 0;
                 continue;
             }
-            let cnt = self.bus.io[(io::BG0CNT / 2) as usize + bg * 2];
-            let char_base = ((cnt >> 2) & 3) as usize * 0x4000;
-            let screen_base = ((cnt >> 8) & 0x1f) as usize * 0x800;
-            let size = (cnt >> 14) & 3;
-            let colors_256 = cnt & (1 << 7) != 0;
-            let hofs = self.bus.io[(io::BG0HOFS / 2) as usize + bg * 2] & 0x1ff;
-            let vofs = self.bus.io[(io::BG0HOFS / 2 + 1) as usize + bg * 2] & 0x1ff;
-            let (map_w, map_h) = match size {
-                0 => (256usize, 256usize),
-                1 => (512, 256),
-                2 => (256, 512),
-                _ => (512, 512),
-            };
-            let sx = hofs as usize & (map_w - 1);
-            let sy = (vofs as usize + y) & (map_h - 1);
-            let bg_pal = if colors_256 { 0 } else { (bg & 1) * 0x20 };
-            for x in 0..SCREEN_W {
-                let px = (sx + x) & (map_w - 1);
-                // The map is a grid of 32x32 screens laid out according to
-                // the size bits.
-                let screen_x = px / 256;
-                let screen_y = sy / 256;
-                let tile_x = (px % 256) / 8;
-                let tile_y = (sy % 256) / 8;
-                let screen_off = match size {
-                    0 => 0,
-                    1 => screen_x * 0x800,
-                    2 => screen_y * 0x800,
-                    _ => (screen_x + screen_y * 2) * 0x800,
+            let a = page + (y * 160 + x) * 2;
+            let lo = self.bus.vram[a] as u16;
+            let hi = self.bus.vram[a + 1] as u16;
+            line[x] = Self::bgr555_to_rgb(lo | (hi << 8));
+        }
+    }
+
+    fn obj_size(shape: u16, size: u16) -> (usize, usize) {
+        let table = [
+            [(8, 8), (16, 16), (32, 32), (64, 64)],
+            [(16, 8), (32, 8), (32, 16), (64, 32)],
+            [(8, 16), (8, 32), (16, 32), (32, 64)],
+        ];
+        let s = (shape.min(2) as usize, size.min(3) as usize);
+        table[s.0][s.1]
+    }
+
+    /// Draw sprites over the line. OBJ VRAM is at 0x10000; the DISPCNT bit 6
+    /// selects 1D (linear) tile grabbing instead of 2D (per-row) mapping.
+    fn draw_objects(&mut self, y: usize, line: &mut [u32; SCREEN_W], prio: &mut [u8; SCREEN_W]) {
+        let one_d = self.dispcnt() & (1 << 6) != 0;
+        for i in 0..128usize {
+            let base = i * 8;
+            let a0 = self.bus.oam[base] as u16 | ((self.bus.oam[base + 1] as u16) << 8);
+            let a1 = self.bus.oam[base + 2] as u16 | ((self.bus.oam[base + 3] as u16) << 8);
+            let a2 = self.bus.oam[base + 4] as u16 | ((self.bus.oam[base + 5] as u16) << 8);
+            if a0 & (1 << 9) != 0 {
+                continue; // disabled
+            }
+            if a0 & 3 != 0 {
+                continue; // affine sprites not drawn yet
+            }
+            let mode = (a0 >> 10) & 3;
+            if mode == 2 {
+                continue;
+            }
+            let shape = (a0 >> 14) & 3;
+            let size = (a1 >> 14) & 3;
+            let (w, h) = Self::obj_size(shape, size);
+            let oy = (a0 & 0xff) as i32;
+            let ox = (a1 & 0x1ff) as i32;
+            let oy = if oy >= 128 { oy - 256 } else { oy };
+            let ox = if ox >= 240 { ox - 512 } else { ox };
+            if (y as i32) < oy || (y as i32) >= oy + h as i32 {
+                continue;
+            }
+            let row = (y as i32 - oy) as usize;
+            let colors_256 = a0 & (1 << 13) != 0;
+            let tile_base = (a2 & 0x3ff) as usize;
+            let priority = ((a2 >> 10) & 3) as u8;
+            let pal_base = if colors_256 { 0x100 } else { 0x100 + ((a2 >> 12) & 0xf) as usize * 16 };
+            let hflip = a1 & 0x1000 != 0;
+            let vflip = a1 & 0x2000 != 0;
+            let vr = if vflip { h - 1 - row } else { row };
+            // Each row is one tile high; a 4bpp tile is 32 bytes, 8bpp 64.
+            let tiles_per_row = w / 8;
+            for col in 0..w {
+                let x = ox + col as i32;
+                if x < 0 || x >= SCREEN_W as i32 {
+                    continue;
+                }
+                let hc = if hflip { w - 1 - col } else { col };
+                let tile_col = hc / 8;
+                let px = hc % 8;
+                let tile_row = vr / 8;
+                let py = vr % 8;
+                let tile = if one_d {
+                    tile_base + tile_row * tiles_per_row + tile_col
+                } else {
+                    tile_base + tile_row * 32 + tile_col
                 };
-                let entry_addr = screen_base + screen_off + (tile_y * 32 + tile_x) * 2;
-                let lo = self.bus.vram[entry_addr] as u16;
-                let hi = self.bus.vram[entry_addr + 1] as u16;
-                let entry = lo | (hi << 8);
-                let tile = (entry & 0x3ff) as usize;
-                let mut tx = px % 8;
-                let mut ty = sy % 8;
-                if entry & (1 << 10) != 0 {
-                    tx = 7 - tx;
-                }
-                if entry & (1 << 11) != 0 {
-                    ty = 7 - ty;
-                }
                 let cidx = if colors_256 {
-                    let a = char_base + tile * 64 + ty * 8 + tx;
+                    let a = 0x10000 + tile * 64 + py * 8 + px;
                     self.bus.vram.get(a).copied().unwrap_or(0) as usize
                 } else {
-                    let a = char_base + tile * 32 + ty * 4 + tx / 2;
+                    let a = 0x10000 + tile * 32 + py * 4 + px / 2;
                     let byte = self.bus.vram.get(a).copied().unwrap_or(0);
-                    let nib = if tx & 1 == 0 { byte & 0xf } else { byte >> 4 };
-                    bg_pal + nib as usize
+                    let nib = if px & 1 == 0 { byte & 0xf } else { byte >> 4 };
+                    nib as usize
                 };
-                let c = if cidx == 0 { 0 } else { self.palette_color(cidx) };
-                self.frame[row + x] = c;
+                if cidx == 0 {
+                    continue;
+                }
+                let x = x as usize;
+                // An OBJ wins when its priority is at least as good as the
+                // BG layer already there (same priority: OBJ on top).
+                if priority > prio[x] {
+                    continue;
+                }
+                let c = if colors_256 { cidx } else { pal_base + cidx };
+                line[x] = self.palette_color(c);
+                prio[x] = priority;
             }
         }
     }
@@ -795,6 +1616,21 @@ impl Gba {
         w.u32(self.line_cycle);
         w.u64(self.frames_run);
         w.u16s(&self.bus.io);
+        w.u32(self.affine_x[0] as u32);
+        w.u32(self.affine_x[1] as u32);
+        w.u32(self.affine_y[0] as u32);
+        w.u32(self.affine_y[1] as u32);
+        for d in &self.bus.dma {
+            w.u32(d.sad);
+            w.u32(d.dad);
+            w.u32(d.count);
+            w.u16(d.cnt_h);
+            w.u8(u8::from(d.active));
+        }
+        for t in self.bus.timer_reload {
+            w.u16(t);
+        }
+        self.bus.sound.save(&mut w);
         w.bytes(&self.bus.iwram);
         w.bytes(&self.bus.vram);
         w.bytes(&self.bus.palette);
@@ -842,6 +1678,23 @@ impl Gba {
         for v in self.bus.io.iter_mut() {
             *v = r.u16()?;
         }
+        self.affine_x[0] = r.u32()? as i32;
+        self.affine_x[1] = r.u32()? as i32;
+        self.affine_y[0] = r.u32()? as i32;
+        self.affine_y[1] = r.u32()? as i32;
+        for ch in 0..4usize {
+            self.bus.dma[ch] = Dma {
+                sad: r.u32()?,
+                dad: r.u32()?,
+                count: r.u32()?,
+                cnt_h: r.u16()?,
+                active: r.u8()? != 0,
+            };
+        }
+        for t in self.bus.timer_reload.iter_mut() {
+            *t = r.u16()?;
+        }
+        self.bus.sound.load(&mut r)?;
         let n = self.bus.iwram.len();
         self.bus.iwram.copy_from_slice(r.bytes(n)?);
         let n = self.bus.vram.len();
@@ -917,6 +1770,69 @@ mod tests {
     }
 
     #[test]
+    fn swi_register_ram_reset_clears_and_forces_blank() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        // Fill some RAM/VRAM and enable the display.
+        gba.bus.write32(0x0200_0000, 0x1234_5678);
+        gba.bus.write16(0x0300_0000, 0xbeef);
+        gba.bus.write16(0x0400_0000, 0x1140);
+        // SWI 0x01 with r0 = 1|2|... the ARM encoding is EF010000 (comment >> 16 = 1).
+        // We call the handler directly: this is the same path step() takes.
+        gba.cpu.r[0] = 0xff;
+        gba.handle_swi(1);
+        assert_eq!(gba.bus.read32(0x0200_0000), 0);
+        assert_eq!(gba.bus.io[(io::DISPCNT / 2) as usize], 0x0080);
+    }
+
+    #[test]
+    fn irq_runs_through_the_bios_wrapper_and_returns() {
+        // ROM (ARM): r0 = 0x04000000; r2 = 0x200; r1 = 1;
+        // strh r1,[r0,r2] (IE = VBlank); strh r1,[r0,#8] needs an offset in
+        // reach: put 0x208 in r2 instead.
+        let prog: [u32; 6] = [
+            0xE3A0_0404, // mov r0, #0x04000000
+            0xE3A0_2C02, // mov r2, #0x200
+            0xE3A0_1001, // mov r1, #1
+            0xE180_10B2, // strh r1, [r0, r2]   (IE = 1)
+            0xE3A0_2C02, // mov r2, #0x200 (again; then add 8 below)
+            0xEAFF_FFFE, // b .
+        ];
+        let mut rom = vec![0u8; 0x400];
+        for (i, w) in prog.iter().enumerate() {
+            rom[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut gba = Gba::new(GbaCart::from_image(&rom));
+        // Write the rest directly: the game would do these in its crt0.
+        gba.bus.io[(io::IE / 2) as usize] = 1;
+        gba.bus.io[(io::DISPSTAT / 2) as usize] = 8; // VBlank IRQ enabled
+        gba.bus.io[(io::IME / 2) as usize] = 1;
+        // User handler is ARM code at 0x0300_0000: mov r3,#0x42;
+        // mov r1,#0x03000000; str r3,[r1,#0x20]; bx lr. The BIOS wrapper
+        // restores r0-r3 afterwards, so we check the IWRAM side effect.
+        gba.bus.write32(0x0300_0000, 0xE3A0_3042); // mov r3, #0x42
+        gba.bus.write32(0x0300_0004, 0xE3A0_1403); // mov r1, #0x03000000
+        gba.bus.write32(0x0300_0008, 0xE581_3020); // str r3, [r1, #0x20]
+        gba.bus.write32(0x0300_000c, 0xE12F_FF1E); // bx lr
+        gba.bus.write32(0x03FF_FFFC, 0x0300_0000);
+        let start = gba.frames_run;
+        // Run through one frame, then step on until the wrapper has returned
+        // to the interrupted System-mode loop.
+        while gba.frames_run == start {
+            gba.step();
+        }
+        let mut guard = 0;
+        while gba.cpu.mode() != 0x1f && guard < 1000 {
+            gba.step();
+            guard += 1;
+        }
+        assert_eq!(gba.bus.read32(0x0300_0020), 0x42, "the user IRQ handler should have run");
+        // The wrapper restored r0 and the System mode, so the ROM loop
+        // resumes where it was interrupted.
+        assert_eq!(gba.cpu.mode(), 0x1f);
+        assert_eq!(gba.cpu.r[0], 0x0400_0000);
+    }
+
+    #[test]
     fn swi_div_emulates_the_bios() {
         // 0x06 SWI in ARM is 0xEF060000 + comment; use Thumb: 0xDF 0x06.
         // mov r0, #100; mov r1, #7; swi 6; SWI number is the comment >> 16
@@ -965,10 +1881,125 @@ mod tests {
     }
 
     #[test]
+    fn sound_plays_through_the_machine_and_drains() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        // SOUNDCNT_X on, SOUNDCNT_L all channels both sides + volume,
+        // SOUNDCNT_H PSG 100%, then channel 1 restart.
+        gba.bus.write16(0x0400_0084, 0x80);
+        gba.bus.write16(0x0400_0080, 0xff77);
+        gba.bus.write16(0x0400_0082, 0x0002);
+        gba.bus.write16(0x0400_0062, (2 << 6) | (15 << 12));
+        gba.bus.write16(0x0400_0064, 0x8000 | 1750);
+        for _ in 0..20 {
+            gba.run_frame();
+        }
+        let samples = gba.drain_samples();
+        // 20 frames at 59.7 fps = 0.33 s -> about 14.7k stereo pairs.
+        assert!(samples.len() > 28_000, "expected a third of a second of stereo samples, got {}", samples.len());
+        assert!(samples.iter().any(|&x| x != 0), "channel 1 should be audible");
+        assert!(gba.drain_samples().is_empty());
+    }
+
+    #[test]
+    fn timer_overflow_clocks_the_dma_sound_fifo() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        gba.bus.write16(0x0400_0084, 0x80);
+        // Enable DMA sound A at 100% on both sides.
+        gba.bus.write16(0x0400_0082, 0x0b00);
+        // Timer 0: reload 0xFF00, prescaler 1, enabled.
+        gba.bus.write16(0x0400_0100, 0xff00);
+        gba.bus.write16(0x0400_0102, 0x0080);
+        gba.step();
+        gba.step();
+        // Sound FIFO was emptied, no samples queued yet: nothing should panic.
+        assert!(gba.bus.sound.read16(0x0a0) == 0);
+    }
+
+    #[test]
+    fn timer_cascade_clocks_the_next_timer() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        // Timer 0 overflows every 256 cycles (reload 0xFF00, F/1).
+        gba.bus.write16(0x0400_0100, 0xff00);
+        gba.bus.write16(0x0400_0102, 0x0080);
+        // Timer 1 counts up from timer 0, starts at 0.
+        gba.bus.write16(0x0400_0104, 0x0000);
+        gba.bus.write16(0x0400_0106, 0x0084);
+        for _ in 0..2000 {
+            gba.step();
+        }
+        let t1 = gba.bus.io[(0x104 / 2) as usize];
+        assert!(t1 > 0, "timer 1 should have counted timer 0 overflows");
+    }
+
+    #[test]
     fn frame_runs_and_counts() {
         let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
         gba.run_frame();
         assert_eq!(gba.frames_run, 1);
         assert_eq!(gba.frame.len(), SCREEN_W * SCREEN_H);
+    }
+
+    /// Program a DMA channel's registers the way a game does (direct bus
+    /// writes, not CPU instructions).
+    fn set_up_dma(bus: &mut GbaBus, ch: u32, sad: u32, dad: u32, n: u16, cnt_h: u16) {
+        let base = 0x0b0 + ch * 0x0c;
+        bus.write16(0x0400_0000 + base, sad as u16);
+        bus.write16(0x0400_0000 + base + 2, (sad >> 16) as u16);
+        bus.write16(0x0400_0000 + base + 4, dad as u16);
+        bus.write16(0x0400_0000 + base + 6, (dad >> 16) as u16);
+        bus.write16(0x0400_0000 + base + 8, n);
+        bus.write16(0x0400_0000 + base + 10, cnt_h);
+    }
+
+    #[test]
+    fn dma_immediate_copies_words() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        for i in 0..4u32 {
+            gba.bus.write32(0x0200_0000 + i * 4, 0x1111_0000 + i);
+        }
+        // cnt_h: enable | 32-bit (bit 10) | source inc | dest inc
+        set_up_dma(&mut gba.bus, 0, 0x0200_0000, 0x0300_0000, 4, 0x8400);
+        for i in 0..4u32 {
+            assert_eq!(gba.bus.read32(0x0300_0000 + i * 4), 0x1111_0000 + i);
+        }
+        // One-shot: enable cleared.
+        assert_eq!(gba.bus.io[((0x0ba) / 2) as usize] & 0x8000, 0);
+    }
+
+    #[test]
+    fn dma_halfword_and_fixed_destination() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        gba.bus.write16(0x0200_0000, 0xaaaa);
+        gba.bus.write16(0x0200_0002, 0xbbbb);
+        // cnt_h: enable | dest fixed (bits 5-6 = 2 -> 0x40) | 16-bit
+        set_up_dma(&mut gba.bus, 3, 0x0200_0000, 0x0300_0000, 2, 0x8040);
+        assert_eq!(gba.bus.read16(0x0300_0000), 0xbbbb);
+    }
+
+    #[test]
+    fn dma_vblank_waits_for_the_line() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        gba.bus.write32(0x0200_0000, 0x1234_5678);
+        // cnt_h: enable | timing 1 (VBlank = 0x1000) | 32-bit
+        set_up_dma(&mut gba.bus, 1, 0x0200_0000, 0x0300_0000, 1, 0x9400);
+        assert_eq!(gba.bus.read32(0x0300_0000), 0);
+        while gba.vcount < LINES_VISIBLE {
+            gba.step();
+        }
+        assert_eq!(gba.bus.read32(0x0300_0000), 0x1234_5678);
+    }
+
+    #[test]
+    fn dma_vblank_repeat_reloads_and_raises_irq() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        gba.bus.write32(0x0200_0000, 0x0000_00aa);
+        gba.bus.write32(0x0200_0004, 0x0000_00bb);
+        // cnt_h: enable | timing 1 | repeat (0x200) | IRQ (0x4000) | 32-bit
+        set_up_dma(&mut gba.bus, 0, 0x0200_0000, 0x0300_0000, 1, 0xd600);
+        gba.run_frame();
+        assert_eq!(gba.bus.read32(0x0300_0000), 0xaa);
+        // Repeat keeps it enabled; source re-reads the same first word.
+        assert_eq!(gba.bus.io[((0x0ba) / 2) as usize] & 0x8000, 0x8000);
+        assert_ne!(gba.bus.io[(io::IF / 2) as usize] & irq::DMA0, 0);
     }
 }

@@ -197,6 +197,16 @@ fn run_gba(opts: &Options, rom: &std::path::Path, bytes: &[u8]) -> Result<(), St
     let frames = if opts.frames == 0 { 1 } else { opts.frames };
     for _ in 0..frames {
         gba.run_frame();
+        if opts.wav.is_none() {
+            gba.drain_samples();
+        }
+    }
+    if let Some(path) = &opts.wav {
+        let samples = gba.drain_samples();
+        write_wav(path, &samples)?;
+        if !opts.quiet {
+            eprintln!("ezgb: wrote {} ({} samples)", path.display(), samples.len() / 2);
+        }
     }
     if let Some(path) = &opts.dump {
         let frame = Frame::from_pixels(gba.frame_packed(), gba.frame_width(), gba.frames_run);

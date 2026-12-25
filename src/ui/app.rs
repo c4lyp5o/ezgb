@@ -97,8 +97,7 @@ impl Running {
     fn drain_samples(&mut self) -> Vec<i16> {
         match self {
             Running::Gb(m) => m.drain_samples(),
-            // The GBA has no sound yet.
-            Running::Gba(_) => Vec::new(),
+            Running::Gba(g) => g.drain_samples(),
         }
     }
 

@@ -343,7 +343,7 @@ impl Arm7 {
     }
 
     /// Write the CPSR (MSR / exception return), banking as the mode changes.
-    fn write_cpsr(&mut self, v: u32) {
+    pub fn write_cpsr(&mut self, v: u32) {
         let old = self.mode();
         let new = v & 0x1f;
         if new != old {
@@ -849,7 +849,7 @@ impl Arm7 {
         } else {
             let value = self.reg(rd);
             match sh {
-                1 => bus.write16(use_addr & !1, value as u16),
+                1 => bus.write16(use_addr, value as u16),
                 2 => bus.write8(use_addr, value as u8),
                 _ => return,
             }
@@ -972,7 +972,10 @@ impl Arm7 {
             if b {
                 bus.write8(use_addr, value as u8);
             } else {
-                bus.write32(use_addr & !3, value);
+                // Raw address: the bus aligns and rotates (a misaligned store
+                // rotates its value right by the byte offset on an ARM7TDMI,
+                // and the 8-bit save bus keeps only the low byte).
+                bus.write32(use_addr, value);
             }
             if (!p || w) && rn != 15 {
                 self.r[rn] = addr;
@@ -1280,12 +1283,12 @@ impl Arm7 {
                 let addr = self.r[rb].wrapping_add(self.r[rm]);
                 match op {
                     0 => {
-                        // STR
-                        bus.write32(addr & !3, self.r[rd]);
+                        // STR (raw address; the bus aligns and rotates)
+                        bus.write32(addr, self.r[rd]);
                     }
                     1 => {
                         // STRH
-                        bus.write16(addr & !1, self.r[rd] as u16);
+                        bus.write16(addr, self.r[rd] as u16);
                     }
                     2 => {
                         // STRB
@@ -1341,7 +1344,7 @@ impl Arm7 {
                 } else if byte {
                     bus.write8(addr, self.r[rd] as u8);
                 } else {
-                    bus.write32(addr & !3, self.r[rd]);
+                    bus.write32(addr, self.r[rd]);
                 }
             }
             0x8 => {
@@ -1356,7 +1359,7 @@ impl Arm7 {
                     // Thumb halfword load: bit0 misalignment rotates right by 8.
                     self.r[rd] = if addr & 1 != 0 { v.rotate_right(8) } else { v };
                 } else {
-                    bus.write16(addr & !1, self.r[rd] as u16);
+                    bus.write16(addr, self.r[rd] as u16);
                 }
             }
             0x9 => {
@@ -1369,7 +1372,7 @@ impl Arm7 {
                     if (addr & 3) != 0 { v = v.rotate_right((addr & 3) * 8); }
                     self.r[rd] = v;
                 } else {
-                    bus.write32(addr & !3, self.r[rd]);
+                    bus.write32(addr, self.r[rd]);
                 }
             }
             0xa => {
