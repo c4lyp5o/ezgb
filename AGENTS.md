@@ -25,18 +25,23 @@ Guidance for AI coding agents working on ezgb, one of the ez* apps. Humans:
   ```bash
   cargo test && cargo test --features window
   cargo clippy --all-targets -- -D warnings && cargo clippy --all-targets --features window -- -D warnings
+  (cd android && cargo test && cargo clippy --all-targets -- -D warnings && cargo clippy --target aarch64-linux-android -- -D warnings)
   ```
 
-- The default build is headless with no GUI dependencies; the window is behind `--features window`. Keep it that way.
+- The default build is headless with no GUI dependencies; the window is behind `--features window`. Keep it that way. `ui` itself is always built: the Android app uses its drawing, settings and sound.
 - A cartridge with an unsupported mapper (anything but MBC1/2/3/5) is refused at load with a message naming the chip; never run it with the wrong banks.
 - Timing is scanline-driven, not dot-exact. Mid-line register writes are quantised to the CPU cycle that made them. Dot-exact PPU timing and the OAM-corruption bug are deliberate, open decisions; don't change the model without the owner.
 - CPU accuracy changes must keep the SingleStepTests SM83 vectors at 0 failed (sample 2,000 cases in the fixture; `EZGB_SM83_BIN` for all 500,000) and the save-state round trip byte-identical.
-- The Game Boy Advance core is `src/arm7.rs` (ARM7TDMI, checked against the SingleStepTests ARM7TDMI sample in `tests/arm7_sst.rs`) and `src/gba.rs` (bus, memory map, timers, PPU modes 0/3/4, SWI HLE, save states). `.gba` files load through both the CLI and the window UI (`Running::Gba`): 240x160 doubled into the 512x448 surface, keyboard/gamepad keys via `Gba::set_buttons` (KEYINPUT active low). Cheats are Game Boy only. The `gba-tests` ROMs are the gate: `arm.gba`, `thumb.gba` and `memory.gba` must print "All tests passed"; `bios.gba` needs a real 16 KiB BIOS image.
+- The Game Boy Advance core: `arm7` (ARM7TDMI, checked by `tests/arm7_sst.rs`; `EZGB_ARM7_BIN` for a full fixture), `gba` (bus, timers, DMA, frame loop), `gba_ppu`, `gba_sound`, `gba_bios` (the BIOS functions without a BIOS) and `gba_cart`. The `gba-tests` ROMs are the gate: `arm`, `thumb`, `memory`, `bios` and `save/*` must print "All tests passed".
+- The front ends (command line, window, Android) talk to `Console` (`src/console.rs`), never to `Machine` or `Gba`. A pad is `Pad`, the ten bits of `gba::key`; `gb_pad` narrows it for a Game Boy.
+- `android/` is its own Cargo workspace. `android/src/app.rs` has no Android in it, so test there. Build the APK with Gradle (see DEVELOPER.md).
+- Speed claims come from `cargo run --release --example bench`; compare with the old build side by side, at the same frame count.
 - The app is named `ezgb`, lowercase, in UI and docs.
 - Docs follow the ez writing style: talk to "you", task-titled sections, numbered steps that start with a verb, "You should see …", troubleshooting as a table. `README.md` is for players; build, internals and measurements go in `DEVELOPER.md`.
 
 ## Cheats and input notes
 
-- Cheats: `src/cheat.rs` (GameShark / Game Genie). `Machine::set_cheats` applies them before every frame; a Game Genie code patches ROM reads with a compare check and never mutates the cartridge. Per-game lists live under `~/.config/ezgb/cheats/<rom>.cheats` (not next to the ROM).
-- `--load-ram` loads the battery file before boot for Game Boy and Game Boy Advance ROMs; GBA requires a matching save size.
-- `Gba::set_buttons` sets KEYINPUT active low; the window UI drives both systems through `Running::{Gb,Gba}` in `src/ui/app.rs` (the pad bits differ: GB `button::*` in a `u8`, GBA `gba::key::*` in a `u16`).
+- Cheats: `src/cheat.rs` (GameShark and Game Genie for a Game Boy; CodeBreaker and plain addresses for a Game Boy Advance). `Console::set_cheats` applies them before every frame; a Game Genie code patches ROM reads with a compare check and never mutates the cartridge.
+- Files: `~/.config/ezgb/{saves,states,screens,cheats}/<whole ROM file name>…`, never next to the ROM. Saves and cheats under the older `<stem>` names are still read.
+- `Console::battery` includes the MBC3 clock with the time it was saved; `load_battery` moves the clock on.
+- `--load-ram` loads the battery file before boot for both consoles; a Game Boy Advance save must have the matching size.

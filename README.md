@@ -1,8 +1,8 @@
 # ezgb
 
-ezgb plays Nintendo Game Boy and Game Boy Color games on your computer. It is
-one small program with nothing else to install. You bring the games: ezgb does
-not come with any.
+ezgb plays Game Boy, Game Boy Color and Game Boy Advance games on your computer
+or Android phone. It is one small program with nothing else to install. You
+bring the games: ezgb does not come with any.
 
 [![CI](https://github.com/c4lyp5o/ezgb/actions/workflows/ci.yml/badge.svg)](https://github.com/c4lyp5o/ezgb/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -10,27 +10,28 @@ not come with any.
 ## What it does
 
 - **Runs most of the Game Boy library.** ezgb has the cartridge chips (MBC1,
-  MBC2, MBC3 and MBC5) behind most licensed games, in monochrome and colour.
-  See [which games run](DEVELOPER.md#which-games-run).
+  MBC2, MBC3 and MBC5) behind most licensed games, in monochrome and colour,
+  and plays Game Boy Advance games without a BIOS file. See [which games run](DEVELOPER.md#which-games-run).
 - **Speeds games up.** Fast-forward at 2, 4 or 8 times normal speed, for the
   slow parts.
 - **Keeps your progress.** In-game saves are kept as you play. Save states
-  freeze the game at any moment.
-- **Cheats.** Takes GameShark codes (`01FF16D0`) and Game Genie codes
-  (`0A1-B9F`).
-- **Rewinds.** Hold a key to go back up to 15 seconds.
+  freeze the game at any moment, and Android carries on where you left off.
+- **Cheats.** Takes GameShark (`01FF16D0`) and Game Genie (`0A1-B9F`) codes,
+  and CodeBreaker codes (`82001234:0063`) for Game Boy Advance games.
+- **Rewinds.** Hold a key to go back up to 15 seconds, on a computer.
 - **Picture filters.** Sharp pixels, smoothed pixel art (Scale2x, xBR), AMD
   FSR 1, an old TV (CRT) or a composite cable (NTSC).
-- **Keyboard, mouse or gamepad.** Xbox, PlayStation, Switch Pro and 8BitDo
+- **Keyboard, mouse, touch or gamepad.** Xbox, PlayStation, Switch Pro and 8BitDo
   pads work without setup.
 
 ## Quick start
 
 ### What you need
 
-- A computer with Windows 10 or 11, Linux, or macOS 11 or newer.
-- A game: a ROM file (`.gb`, `.gbc` or `.gba`, or a `.zip` with one inside) of a game
-  you own.
+- A computer with Windows 10 or 11, Linux, or macOS 11 or newer; or an
+  Android phone with Android 8.0 or newer.
+- A game: a ROM file (`.gb`, `.gbc` or `.gba`, or a `.zip` with one
+  inside) of a game you own.
 
 ### 1. Get ezgb
 
@@ -39,6 +40,7 @@ Pick one:
 - **[Windows](#windows)**
 - **[Linux](#linux)**
 - **[macOS](#macos)**
+- **[Android](#android)**
 
 #### Windows
 
@@ -84,14 +86,29 @@ tar xzf $NAME.tar.gz
 ```
 
 You should see `ezgb-v….tar.gz: OK`, then the ezgb window. On macOS, ezgb
-plays without sound for now.
+has no sound and takes no gamepads for now.
+
+#### Android
+
+1. On your phone, open the
+   [latest release](https://github.com/c4lyp5o/ezgb/releases/latest).
+2. Tap `ezgb-vX.Y.Z-android.apk` to download it.
+3. Open the download. If Android asks, allow your browser to install apps.
+4. Tap **Install**, then **Open**.
 
 ### 2. Start a game
+
+On a computer:
 
 1. Click **Choose a game...**.
 2. Go to the folder with your games: **Enter** opens a folder, **Backspace**
    goes up one.
-3. Choose a `.gb`, `.gbc` or `.zip` file.
+3. Choose a `.gb`, `.gbc`, `.gba` or `.zip` file.
+
+On Android:
+
+1. Tap **+ Add a game...**.
+2. Pick a `.gb`, `.gbc`, `.gba` or `.zip` file from your phone.
 
 You should see the game's title screen. ezgb remembers the game, so next time
 it is in the list.
@@ -100,11 +117,14 @@ Not working? See [Not working?](#not-working)
 
 ## Play
 
+### On a computer
+
 | Key | Does |
 | --- | --- |
 | Arrows | D-pad |
 | X / Z | A / B |
-| Enter / Backspace | Start / Select |
+| Enter | Start |
+| Right Shift or Backspace | Select |
 | Q / W | L / R (Game Boy Advance) |
 | F | Speed: normal, x2, x4, x8 |
 | Tab (hold) | Fast-forward, as fast as your computer goes |
@@ -118,53 +138,74 @@ Menus take the arrows, Enter and Esc, or the mouse. **Controls** in the menu
 lists every key.
 
 A gamepad works without setup. The D-pad or left stick moves. The bottom and
-left buttons are B, the right and top buttons are A. Hold LB to rewind and RB
-to fast-forward. **Back + Start** opens the menu. On a Game Boy Advance game
-LB and RB are the console's L and R; fast-forward and rewind are the Tab and
-R keys only.
+left buttons are B, the right and top buttons are A. Hold the left trigger to
+rewind and the right one to fast-forward. LB and RB do the same in Game Boy
+games; in Game Boy Advance games they are L and R. **Back + Start** opens the
+menu.
+
+### On Android
+
+- **D-pad, A and B** play the game. Game Boy Advance games also get **L** and
+  **R**. Touch between A and B to press both.
+- **START** and **SELECT** are the console's own buttons.
+- **>>** speeds the game up. Tap it again for x4, x8 and back to normal.
+- **MENU**, or your phone's Back gesture, pauses the game.
+
+A Bluetooth or USB gamepad works too, and the touch buttons hide while you use
+it. Its triggers step the speed.
+
+The first game you start shows **How to play**. It is in the menu if you want
+it again.
 
 ## Speed up a game
 
 Fast-forward makes the slow parts quick: walking, grinding, long intros.
 
-1. Press **F**.
-2. Press it again to go from x2 to x4, then x8, then back to normal.
+1. Press **F** on a computer, or tap **>>** on Android.
+2. Press or tap again to go from x2 to x4, then x8, then back to normal.
 
-You should see the speed in the status bar. Sound is off while the game runs
-fast, and comes back at normal speed. Each game starts at normal speed.
+You should see the speed in the status bar (computer) or on the button
+(Android). Sound is off while the game runs fast, and comes back at normal
+speed. Each game starts at normal speed.
 
 ## Save your progress
 
 - **In-game saves.** Games that save on the cartridge save as they did on the
-  console. ezgb writes the save within two seconds.
+  console. ezgb writes the save within a few seconds. A clock in the cartridge
+  goes on while ezgb is closed.
 - **Save states** freeze the whole game at one moment. Open the menu and
-  choose **Save state**. **Load state** goes back to it. There are four slots
-  per game; F5 and F9 use slot 1.
+  choose **Save state**. **Load state** goes back to it. A computer has four
+  slots per game; F5 and F9 use slot 1. Android has one per game.
+- **Leaving Android keeps your place.** Next time, the game starts where you
+  were.
 
 ## Use cheat codes
 
-ezgb takes GameShark codes (`01FF16D0`: type `01`, then the byte, then the
-address low byte first) and Game Genie codes (`0A1-B9F`, or the nine-digit
-`DD2-103-ACB` with a compare byte). Look for codes for your exact game: a
-Japanese or European version often needs other ones.
+| Your game | Codes ezgb takes |
+| --- | --- |
+| Game Boy, Game Boy Color | GameShark (`01FF16D0`) and Game Genie (`0A1-B9F` or `DD2-103-ACB`) |
+| Game Boy Advance | CodeBreaker (`82001234:0063`), or an address and its value (`02001234:63`) |
+
+ezgb cannot read encrypted Game Boy Advance codes: GameShark, Action Replay,
+and CodeBreaker lists that start with a `9` code. Look for codes for your
+exact game: a Japanese or European version often needs other ones.
 
 1. Open the menu and choose **Cheats...**, then **Add a code...**.
-2. Type the code. If a cheat has several codes, put a `+` between them.
-3. Give it a name if you like, after a space: `01FF16D0 Infinite lives`.
-4. Press **Enter**.
+2. Type the code. On Android you can paste it. If a cheat has several codes,
+   put a `+` between them.
+3. Give it a name if you like. On a computer, type it after the code:
+   `01FF16D0 Infinite lives`.
+4. Press **Enter**, or tap **Add**.
 
 You should see it in the list with an `[x]`: it is on. Choose it to switch it
-off or on. **Remove a code...** deletes one. Each game keeps its own list, in
-`~/.config/ezgb/cheats/`.
-
-On the command line, give `--cheat` for each code.
+off or on. **Remove a code...** deletes one. Each game keeps its own list.
 
 A cheat can break a game, or end up in its save. Save a state first. If the
 game misbehaves, switch the cheat off and load that state.
 
 ## Change the picture
 
-Open the menu and choose **Filter**, or press **F2**.
+Open the menu and choose **Filter**, or press **F2** on a computer.
 
 | Filter | Looks like |
 | --- | --- |
@@ -173,9 +214,9 @@ Open the menu and choose **Filter**, or press **F2**.
 | xBR smooth | Smooth curves with clean edges. The best fit for pixel art. |
 | FSR 1 (AMD) | AMD FidelityFX Super Resolution 1. Soft on pixel art. |
 | CRT | An old TV: scanlines and a slight glow. |
-| NTSC composite | A composite cable: softer edges with the colour fringes Game Boy artists drew for. |
+| NTSC composite | A composite cable: softer edges with colour fringes. |
 
-Filters look best at a large **Window size**.
+On a computer, filters look best at a large **Window size**.
 
 ## Where your files are
 
@@ -187,6 +228,11 @@ Filters look best at a large **Window size**.
 | Cheats | `%LOCALAPPDATA%\ezgb\cheats\` | `~/.config/ezgb/cheats/` |
 | Screenshots | `%LOCALAPPDATA%\ezgb\screens\` | `~/.config/ezgb/screens/` |
 
+Each file is named after the whole ROM file, for example `game.gba.sav`.
+
+Android keeps your games and saves inside the app. Uninstalling ezgb deletes
+them.
+
 ## Not working?
 
 | You see | Do this |
@@ -196,7 +242,15 @@ Filters look best at a large **Window size**.
 | *unsupported cartridge mapper 0x..* | The game uses a cartridge chip ezgb does not have yet. See [which games run](DEVELOPER.md#which-games-run). |
 | *ROM header checksum mismatch* | The file is not a Game Boy ROM, or it is damaged. Get a clean copy. |
 | *zip: no .gb, .gbc or .gba file inside* | The zip has no Game Boy or Game Boy Advance ROM in it. Check what is in it. |
-| A `.gba` file shows a black screen or wrong picture | The Game Boy Advance core runs the arm/thumb/memory/save/unsafe test ROMs, tile modes 0-2, bitmap modes 3-5, OBJ sprites, windows, blending and mosaic, DMA, timers, the legacy sound channels and the FIFO Direct Sound, SRAM/Flash/EEPROM saves, and the window front end runs `.gba` games. Use the command line (`ezgb --rom game.gba --frames 600 --dump out.png`) if the window shows nothing. |
+| *not a Game Boy Advance ROM: file is too short* | The file is damaged or is something else. Get a clean copy. |
+| *zip: the ROM inside is damaged (CRC mismatch)* | The zip is damaged. Copy it again. |
+| *Not a ROM this can run* (Android) | The same as the rows above. ezgb does not keep the file. |
+| *Not a code* | The code is for another kind of cheat device, or has a typing mistake: check for an O in place of a 0. See [Use cheat codes](#use-cheat-codes). |
+| A cheat does nothing | The code is for another version of the game, or it only counts from the start: choose **Reset game**. |
+| A save state no longer loads | It was made by an older ezgb. In-game saves still work. |
+| Pokémon Ruby, Sapphire or Emerald says *the internal battery has run dry* | ezgb has no clock for Game Boy Advance cartridges yet. The game plays on; only what depends on the time of day stands still. |
+| A Game Boy Advance game hangs or draws wrong | If you have a BIOS file of your own, try it: `ezgb --rom game.gba --bios gba_bios.bin --window`. |
+| Android: *App not installed* | An older ezgb signed with another key is on the phone. Uninstall it first. This deletes its saves. |
 | *No sound: none of pacat, pw-cat, aplay works here* (Linux) | Install your desktop's sound tools, for example `sudo apt install pulseaudio-utils`. |
 | The game runs slowly | Choose **Sharp pixels**, or a smaller **Window size**. |
 

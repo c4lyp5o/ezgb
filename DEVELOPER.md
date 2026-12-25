@@ -23,7 +23,7 @@ cargo build --release --features window
 
 Sound on Windows goes through WASAPI (`cpal`). On Linux it is piped to
 `pacat`, `pw-cat` or `aplay`, so nothing is linked for it. macOS has no sound
-yet. Android is not built yet.
+yet. Android plays through `cpal`.
 
 ### Without a window
 
@@ -47,6 +47,38 @@ and a resumed run matches an uninterrupted one byte for byte:
 `--window` opens a plain game window without menus. `ezgb --help` lists every
 option.
 
+`--bios gba_bios.bin` runs a `.gba` game on a real 16 KiB BIOS image instead of
+the built-in replacement (`gba_bios`).
+
+### Android
+
+You need the Android SDK with NDK 27, JDK 17 or newer, Gradle 8.14 and
+[cargo-ndk](https://github.com/bbqsrc/cargo-ndk).
+
+1. Add the Android targets and cargo-ndk:
+
+   ```bash
+   rustup target add aarch64-linux-android x86_64-linux-android
+   cargo install cargo-ndk --locked
+   ```
+
+2. Build the APK:
+
+   ```bash
+   cd android
+   gradle assembleRelease
+   ```
+
+You should see `BUILD SUCCESSFUL`. The APK is
+`android/app/build/outputs/apk/release/app-release.apk`. Gradle runs cargo-ndk
+first, for 64-bit Arm phones and x86_64 emulators.
+
+The APK is signed with your own key when `android/keystore.properties`
+exists. It names the key file and its passwords, one per line:
+`storeFile=/home/you/keys/upload.jks`, `storePassword=…`, `keyAlias=…`,
+`keyPassword=…`. Without it the APK is signed with your debug key. Git
+ignores both files.
+
 ## Test
 
 ```bash
@@ -56,7 +88,17 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --features window -- -D warnings
 ```
 
-The tests build their own tiny ROM images, so no game is needed. Never commit
+The Android app's logic is plain Rust and its tests run on any computer:
+
+```bash
+cd android
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo clippy --target aarch64-linux-android -- -D warnings
+```
+
+CI runs the first four on Linux, Windows and macOS, and the Android ones on
+Linux. The tests build their own tiny ROM images, so no game is needed. Never commit
 a game ROM, or a picture or sound made from one.
 
 The CPU gate runs a sample of the
@@ -69,37 +111,67 @@ JSON suite) to run all 500,000:
 EZGB_SM83_BIN=sm83_full.bin cargo test --release --test cpu_sst
 ```
 
+The Game Boy Advance's processor has the same: a sample of 900 cases in
+`tests/data`, and `EZGB_ARM7_BIN` for a larger fixture
+(`cargo test --release --test arm7_sst`).
+
 ## How the code fits together
 
 `src/` is one crate: the library (`ezgb::…`) and the `ezgb` program.
 
 | Module | Holds |
 | --- | --- |
-| `cartridge` | The header, the MBC1/2/3/5 bank controllers, battery RAM, CGB flag |
+| `console` | `Console`: a Game Boy or a Game Boy Advance, as the front ends see it |
+| `cartridge` | The header, the MBC1/2/3/5 bank controllers, battery RAM, the clock, CGB flag |
 | `cpu` | The Sharp SM83, through a small `Bus` trait |
 | `ppu` | The picture chip: registers, VRAM, OAM, palettes, a line at a time |
-| `apu` | The sound chip: two pulse channels, wave, noise, the frame sequencer, 44.1 kHz output |
+| `apu` | The sound chip: two pulse channels, wave, noise, the frame sequencer. The Game Boy Advance uses it too |
+| `blip` | Sound output: band-limited steps, so square waves do not whistle, at 44.1 kHz |
 | `machine` | The CPU's address bus, timer, serial port, DMA, interrupts |
+| `arm7` | The Game Boy Advance's ARM7TDMI, through an `ArmBus` trait |
+| `gba` | Its bus: memory map, wait states, timers, DMA, interrupts, the frame loop |
+| `gba_ppu`, `gba_sound` | Its picture, a line at a time, and its two sample queues |
+| `gba_bios` | What the BIOS functions do, for when there is no BIOS image |
+| `gba_cart` | Its cartridge: ROM, SRAM, Flash and EEPROM |
+| `cheat` | GameShark, Game Genie and CodeBreaker codes, and a game's list of them |
+| `dispatch` | A macro that makes one function per opcode, so decoding is done when compiling |
 | `romzip` | Reading a ROM file, plain or from a zip (its own DEFLATE decoder and CRC-32) |
 | `state`, `rewind` | Save states, and the snapshots rewind steps back through |
 | `frame`, `present`, `fb` | The finished picture, the plain window, and the `0x00RRGGBB` surface menus draw on |
 | `video` | Picture filters, on the CPU across threads |
-| `pace` | Holding the game to a frame rate, and the fast-forward speeds |
-| `ui` | The menus and front end: `font`, `draw`, `widgets`, `config`, `audio`, `pad`, `gamepad`, and `app` behind `--features window` |
+| `pace` | Holding the game to a frame rate or to the screen's refresh, and the fast-forward speeds |
+| `ui` | The menus and front end: `font`, `draw`, `widgets`, `config`, `audio`, `pad`; `gamepad` and `app` behind `--features window` |
 
 Each chip owns its state; only `machine` connects them. The CPU bus is a trait
 so CPU tests can use a fake bus.
 
+`android/` is a separate Cargo workspace and Gradle project.
+`android/src/app.rs` is the whole app as a state machine with no Android in
+it: touch, keys and file picks go in, a picture and sound come out. `layout`
+places the touch buttons, `overlay` draws them, `store` keeps files, and
+`platform` is the Android side (event loop, window, sound). `EzActivity.java`
+adds full screen, the file picker and the Back button.
+
 ### Timing
 
-The machine steps in T-cycles: 4 per CPU machine cycle (2 in CGB double
-speed). The PPU advances 456 dots per line, 154 lines per frame. The APU
-counts the same T-cycles and emits samples at 44.1 kHz through a Q16
-accumulator, so audio never drifts against video.
+The Game Boy counts T-cycles: 4 per CPU machine cycle (2 in CGB double speed).
+The PPU advances 456 dots per line, 154 lines per frame. The CPU's cycles pile
+up until the next moment something can happen (a timer overflow, a change of
+PPU mode), and only then do the other parts catch up. The APU catches up when
+one of its registers is used, or at the end of a frame.
+
+A line is drawn whole, when its drawing starts. A game that changes the scroll
+from a LYC interrupt a few dots into a line sees it one line later than on the
+console.
+
+The Game Boy Advance counts CPU cycles the same way, with the wait states of
+each part of memory and the cartridge's read-ahead buffer. A line is drawn at
+the start of its HBlank.
 
 ### Save states
 
-`Machine::save()` returns a versioned blob (`EZGBST001`). It starts with a
+`Machine::save()` returns a versioned blob (`EZGBST002`; `Gba::save()`
+`EZGBAST03`). It starts with a
 fingerprint of the ROM, so a state never loads into another game. The ROM
 itself is not stored. `Machine::load()` checks everything it reads and refuses
 truncated or foreign data.
@@ -110,6 +182,10 @@ Games run when ezgb has their cartridge's mapper: 0 (ROM only), 1 (MBC1),
 2 (MBC2), 3 (MBC3 with RTC) and 5 (MBC5). Together they cover most of the
 licensed Game Boy and Game Boy Color library. Any other mapper is refused when
 the game loads, with its number in the message.
+
+Game Boy Advance games run with SRAM, Flash (64 and 128 KiB) and EEPROM saves.
+Cartridge extras are not there yet: the clock of Pokémon Ruby, Sapphire and
+Emerald, tilt and light sensors, rumble.
 
 ### Accuracy
 
@@ -126,9 +202,9 @@ SingleStepTests vectors:
 | blargg mem_timing-2 | 3 / 3 |
 | blargg interrupt_time | 1 / 1 |
 | blargg halt_bug | 1 / 1 |
-| blargg dmg_sound | 6 / 10 |
-| blargg cgb_sound | 8 / 11 |
-| blargg oam_bug | 1 / 8 |
+| blargg dmg_sound | 12 / 12 |
+| blargg cgb_sound | 12 / 12 |
+| blargg oam_bug | 2 / 8 |
 
 Game Boy Advance, checked against the community
 [gba-tests](https://github.com/jsmolka/gba-tests) ROMs:
@@ -139,43 +215,80 @@ Game Boy Advance, checked against the community
 | gba-tests thumb | all tests passed |
 | gba-tests memory | all tests passed |
 | gba-tests ppu | visual (hello, shades, stripes) |
-| gba-tests save | not run yet |
-| gba-tests bios | needs the real 16 KiB BIOS image (SWI HLE cannot fake its instruction words) |
-| SingleStepTests ARM7TDMI (sample, 900 cases) | 858 / 900 |
+| gba-tests save (none, SRAM, Flash 64K and 128K) | all tests passed |
+| gba-tests bios, unsafe, nes | all tests passed, without a BIOS image |
+| SingleStepTests ARM7TDMI | 9,000 / 9,000 |
 
-The sound ROMs that fail are the hardware's quirky corners (sweep calculation
-quirks, extra length clocking, wave RAM while a sample is being fetched), and
 `oam_bug` needs the PPU's OAM corruption bug, which a scanline renderer does
-not model. Games rarely depend on them.
+not model. Games rarely depend on it.
 
 ## Speed
 
-About 2,460 frames per second on one core without a window (release build,
-`cpu_instrs` ROM, with WAV and PNG output), so 60 frames leave plenty of room.
+Frames a second on one core of a small cloud server, without a window. A
+console makes 60.
+
+| Test ROM | Frames | 1.0.0 | Now |
+| --- | --- | --- | --- |
+| blargg cpu_instrs | 3,000 | 1,554 | 3,571 |
+| blargg dmg_sound | 3,000 | 1,604 | 6,000 |
+| gba-tests shades | 100 | 46 | 3,333 |
+| gba-tests arm | 100 | 50 | 2,500 |
+| gba-tests nes | 100 | 44 | 625 |
+
+Test ROMs draw little. The benchmark makes its own programs, with every
+layer, 128 sprites and sound on:
+
+```bash
+cargo run --release --example bench
+```
+
+| Workload | Frames a second |
+| --- | --- |
+| Game Boy, busy / asleep until VBlank | 3,723 / 4,856 |
+| Game Boy Color, busy / asleep | 3,596 / 4,589 |
+| Game Boy Advance, four tile layers, ARM / Thumb code / asleep | 469 / 429 / 807 |
+| Game Boy Advance, the same with windows and blending, asleep | 435 |
+| Game Boy Advance, two turned layers and turned sprites, asleep | 680 |
+| Game Boy Advance, a bitmap, asleep | 2,826 |
+
+What made the difference:
+
+| Change | Why |
+| --- | --- |
+| The other parts catch up at the next event, not after every instruction | Most instructions touch only the CPU |
+| One function per opcode, made when compiling | Decoding happens once |
+| Sleeping skips to the next event | Games sleep for much of a frame |
+| Tiles and sprites eight dots at a time, clear dots as a colour of their own | No branch per dot to guess wrong |
+| Layers without colour effects keep only the topmost dot | Eight dots fit in one operation |
 
 ## Release
 
-1. Set the new version in `Cargo.toml`, then refresh the lockfile:
+1. Set the new version in `Cargo.toml` and `android/Cargo.toml`, then refresh
+   the lockfiles:
 
    ```bash
    cargo update -p ezgb --offline
+   (cd android && cargo update -p ezgb -p ezgb-android --offline)
    ```
 
-2. In `CHANGELOG.md`, move what is under `## [Unreleased]` to a new
+2. If a dependency changed since the last release, write its licence texts
+   anew: `python3 tools/crate_notices.py`.
+3. In `CHANGELOG.md`, move what is under `## [Unreleased]` to a new
    `## [X.Y.Z] - YYYY-MM-DD` section. It becomes the release notes.
-3. Build every platform without publishing: run the **release** workflow by
+4. Build every platform without publishing: run the **release** workflow by
    hand from the Actions tab, or:
 
    ```bash
    gh workflow run release.yml --ref master
    ```
 
-4. When it passes, tag and push:
+5. When it passes, tag and push:
 
    ```bash
    git tag vX.Y.Z
    git push origin vX.Y.Z
    ```
 
-You should see a release with Windows, Linux (x86_64 and arm64) and macOS (Arm
-and Intel) files, plus `SHA256SUMS`.
+You should see a release with Windows, Linux (x86_64 and arm64), macOS (Arm and
+Intel) and Android files, plus `SHA256SUMS`. The APK is signed with your key
+when the four `ANDROID_…` secrets named in `release.yml` are set.
