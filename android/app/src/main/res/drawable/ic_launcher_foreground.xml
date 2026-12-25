@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A handheld: grey body, green screen, dark D-pad, two buttons. Inside the 66 dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#C8CCD8"
+        android:pathData="M39,25 h30 a4,4 0 0 1 4,4 v44 a10,10 0 0 1 -10,10 h-24 a4,4 0 0 1 -4,-4 v-50 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#10141C"
+        android:pathData="M40,30 h28 v24 h-28 z" />
+    <path
+        android:fillColor="#9BBC4A"
+        android:pathData="M44,33 h20 v18 h-20 z" />
+    <path
+        android:fillColor="#10141C"
+        android:pathData="M44,60 h4 v4 h4 v4 h-4 v4 h-4 v-4 h-4 v-4 h4 z" />
+    <path
+        android:fillColor="#C02C6C"
+        android:pathData="M63,63 a3,3 0 1 0 6,0 a3,3 0 1 0 -6,0 z" />
+    <path
+        android:fillColor="#C02C6C"
+        android:pathData="M56,67 a3,3 0 1 0 6,0 a3,3 0 1 0 -6,0 z" />
+</vector>
