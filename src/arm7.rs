@@ -394,21 +394,39 @@ impl Arm7 {
     }
 
     pub fn get_spsr(&self) -> u32 {
-        match Self::spsr_index(self.mode()) {
+        // NBA: GetSPSR() returns the stored value with bit 4 forced on read
+        // (CPSR/SPSR bit 4 is always one on the ARM7TDMI).
+        let v = match Self::spsr_index(self.mode()) {
             Some(i) => self.spsr[i],
             None => self.cpsr,
-        }
+        };
+        v | 0x10
     }
 
     /// Write the CPSR (MSR / exception return), banking as the mode changes.
+    ///
+    /// NBA keeps `r15` as the architectural value and just does `+= 4` at
+    /// the end of an ARM instruction regardless of T, so an MSR that toggles
+    /// the T bit leaves the same number in r15. This core stores the fetch
+    /// pointer (architectural value minus the 8/4 state bias), so when T flips
+    /// we shift the stored pointer by 4 to keep the architectural value fixed.
     pub fn write_cpsr(&mut self, v: u32) {
         self.pipe_valid = false;
+        let old_thumb = self.thumb();
+        let new_thumb = v & T != 0;
         let old = self.mode();
         let new = v & 0x1f;
         if new != old {
             self.set_mode(new);
         }
         self.cpsr = v;
+        if new_thumb != old_thumb {
+            if new_thumb {
+                self.r[15] = self.r[15].wrapping_add(4);
+            } else {
+                self.r[15] = self.r[15].wrapping_sub(4);
+            }
+        }
     }
 
     // ---- flags arithmetic ------------------------------------------------
@@ -789,20 +807,18 @@ impl Arm7 {
             // mode unless the new mode is User (0x10).
             let control_written = !spsr && self.mode() != MODE_USR && field_mask & 1 != 0;
             if spsr {
+                // NBA: p_spsr->v = (GetSPSR().v & ~mask) | (op & mask), where
+                // GetSPSR() already ORs in bit 4 on read — no forcing here.
                 let cur = self.get_spsr();
-                let mut v = (cur & !mask) | (operand & mask);
-                // The SPSR's mode field: bit 4 is forced except for User.
-                if field_mask & 1 != 0 && (v & 0x1f) != MODE_USR {
-                    v |= 0x10;
-                }
+                let v = (cur & !mask) | (operand & mask);
                 if let Some(i) = Self::spsr_index(self.mode()) {
                     self.spsr[i] = v;
                 }
             } else {
-                let mut v = (self.cpsr & !mask) | (operand & mask);
-                if control_written && (v & 0x1f) != MODE_USR {
-                    v |= 0x10;
-                }
+                // NBA: op |= 0x10 when the control byte is written, then the
+                // masked replace (the switch uses the resulting mode field).
+                let op = if control_written { operand | 0x10 } else { operand };
+                let v = (self.cpsr & !mask) | (op & mask);
                 self.write_cpsr(v);
             }
             return;
@@ -823,10 +839,13 @@ impl Arm7 {
             let rm = (instr & 0xf) as usize;
             let shift_type = (instr >> 5) & 3;
             let rs = ((instr >> 8) & 0xf) as usize;
-            // ARM7TDMI: in a register-shifted operand both the value register
-            // and the shift-amount register read PC as +12, not +8.
+            // ARM7TDMI: a register-shifted operand reads the value register (Rm)
+            // as PC+12 (NBA adds 4 before reading it), but the shift-amount
+            // register (Rs) is read *before* that extra +4, so it sees PC+8.
+            // Our r[15] at exec_arm entry is base+4 (step_arm already bumped it),
+            // so Rm = r15+8, Rs = r15+4.
             let rm_val = if rm == 15 { self.r[15].wrapping_add(8) } else { self.r[rm] };
-            let amount = if rs == 15 { self.r[15].wrapping_add(8) } else { self.r[rs] };
+            let amount = if rs == 15 { self.r[15].wrapping_add(4) } else { self.r[rs] };
             self.shift_reg(rm_val, shift_type, amount & 0xff, carry_in != 0)
         } else {
             let rm = (instr & 0xf) as usize;
@@ -919,8 +938,15 @@ impl Arm7 {
                 } // LDRSH
                 _ => return, // SWP-ish, handled elsewhere
             };
-            if (!p || w) && rn != 15 {
-                self.r[rn] = addr;
+            if !p || w {
+                if rn == 15 {
+                    // Writeback to PC: NBA's SetReg(base, GetReg(base)+offset)
+                    // re-reads R15 after its += 4, landing 4 bytes past the
+                    // architectural address in our fetch-pointer model.
+                    self.branch(addr.wrapping_add(4));
+                } else {
+                    self.r[rn] = addr;
+                }
             }
             if rd != 15 {
                 self.r[rd] = value;
@@ -934,8 +960,12 @@ impl Arm7 {
                 2 => bus.write8(use_addr, value as u8),
                 _ => return,
             }
-            if (!p || w) && rn != 15 {
-                self.r[rn] = addr;
+            if !p || w {
+                if rn == 15 {
+                    self.branch(addr.wrapping_add(4));
+                } else {
+                    self.r[rn] = addr;
+                }
             }
         }
     }
@@ -1019,14 +1049,13 @@ impl Arm7 {
             if booth == multiplier {
                 break;
             }
-            shift = 29;
         }
         carry >> 31 != 0
     }
 
     /// NBA MultiplyCarryHi: only the last three Booth iterations matter.
     fn multiply_carry_hi(multiplicand_in: u32, multiplier_in: u32, accum_hi: u32, signed: bool) -> bool {
-        let (mut multiplicand, mut multiplier) = if signed {
+        let (mut multiplicand, multiplier) = if signed {
             (
                 (multiplicand_in as i32 >> 6) as u32,
                 (multiplier_in as i32 >> 26) as u32,
@@ -1315,11 +1344,14 @@ impl Arm7 {
                     cur = cur.wrapping_add(4);
                 }
             }
+            if w {
+                // NBA does the writeback inside the loop, i.e. while switched
+                // to the User bank for an STM^ — so it lands in the user bank,
+                // not in the mode's own bank.
+                self.r[rn] = new_base;
+            }
             if user_bank {
                 self.leave_user_bank();
-            }
-            if w {
-                self.r[rn] = new_base;
             }
         }
     }
@@ -1458,9 +1490,13 @@ impl Arm7 {
                             self.set_nz(v);
                         }
                         13 => {
+                            // NBA Thumb MUL: lhs is the src field (rs), rhs is
+                            // the dst field (rd); C comes from the Booth carry
+                            // model on that ordering.
                             let v = a.wrapping_mul(b);
                             self.r[rd] = v;
                             self.set_nz(v);
+                            self.set_flag(C, Self::multiply_carry_short(b, a, 0));
                         }
                         14 => {
                             let v = a & !b;
@@ -1933,5 +1969,63 @@ mod tests {
         cpu.step(&mut bus);
         cpu.step(&mut bus);
         assert_eq!(cpu.r[0], 1);
+    }
+
+    #[test]
+    fn msr_to_spsr_applies_bit4_through_the_read_value() {
+        // In SVC mode: msr spsr_c, r1 with r1 = 0x88 stores 0x88 (bit 4 is
+        // not forced into the result; GetSPSR ORs bit 4 on read only).
+        let (cpu, _) = run(&[0xe3a0_1088, 0xe161_f001]);
+        assert_eq!(cpu.spsr[1], 0x88, "no forced bit 4 in the stored SPSR");
+        // mrs r0, spsr then reads it back with bit 4 set: 0x88 | 0x10 = 0x98.
+        let (cpu, _) = run(&[0xe3a0_1088, 0xe161_f001, 0xe14f_0000]);
+        assert_eq!(cpu.r[0] & 0xff, 0x98);
+    }
+
+    #[test]
+    fn msr_that_flips_t_keeps_the_architectural_pc() {
+        // msr cpsr_c, #0xbb sets T and mode UND (0x1b). The architectural R15
+        // after an ARM instruction stays base+8 even though the state flipped
+        // to Thumb (where the fetch pointer is arch-4).
+        let (cpu, _) = run(&[0xe321_f0bb]);
+        assert_ne!(cpu.cpsr & T, 0);
+        assert_eq!(cpu.mode(), MODE_UND);
+        let arch = cpu.r[15].wrapping_add(4); // Thumb snapshot bias after the flip
+        assert_eq!(arch, 0x0800_0000 + 12, "arch R15 is base+12, as the vectors show");
+    }
+
+    #[test]
+    fn stm_user_bank_writeback_lands_in_the_user_bank() {
+        // In FIQ mode: stmib r13!, {r3}^ — the writeback goes to the user's
+        // r13, not FIQ's.
+        let mut bus = FlatBus::new(0x0200_0000, &[0]);
+        bus.write32(0x0200_0000, 0xe9e_d0008); // stmib r13!, {r3}^
+        let mut cpu = Arm7::new();
+        cpu.cpsr = MODE_FIQ | I | F;
+        cpu.r[13] = 0x0200_0100; // FIQ sp (live)
+        cpu.r_fiq[5] = 0x0200_0400; // user sp, stashed in the FIQ bank
+        cpu.r[3] = 0xdead_beef;
+        cpu.r[15] = 0x0200_0000;
+        cpu.step(&mut bus);
+        // Address and new base come from the FIQ sp (read before the switch),
+        // and the writeback lands in the user's r13.
+        assert_eq!(cpu.r_fiq[5], 0x0200_0104, "writeback landed in the user bank");
+        assert_eq!(cpu.r[13], 0x0200_0100, "FIQ sp untouched");
+    }
+
+    #[test]
+    fn thumb_mul_sets_c_from_the_booth_model() {
+        // Thumb muls r3, r1, r3 with values where the carry must be clear.
+        // From the SST fixture: r1 = 0x08ee873e, r3 = 0x3b9fc470 -> C = 0.
+        let mut bus = FlatBus::new(0x0800_0000, &[0, 0]);
+        bus.write16_at(0, 0x434b); // muls r3, r1
+        let mut cpu = Arm7::new();
+        cpu.cpsr = T | 0x7000_0000; // C=1 initially so we see it get cleared
+        cpu.r[1] = 0x08ee_873e;
+        cpu.r[3] = 0x3b9f_c470;
+        cpu.r[15] = 0x0800_0000;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.r[3], 0x08ee_873e_u32.wrapping_mul(0x3b9f_c470));
+        assert_eq!(cpu.cpsr & C, 0, "C cleared by the Booth carry model");
     }
 }

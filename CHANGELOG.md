@@ -24,11 +24,17 @@
 - **GBA keys.** `gba::key` and `Gba::set_buttons`: KEYINPUT is active low.
 - **Game Boy Advance core.** `.gba` files now load and run: the ARM7TDMI in
   ARM and Thumb state, the GBA memory map and mirrors, timers, interrupt
-  dispatch, a scanline PPU for bitmap modes 0, 3 and 4, and HLE for the BIOS
-  SWIs the test ROMs use (Div, Sqrt, CpuSet, CpuFastSet, VBlankIntrWait).
-  Save states use the `EZGBAST01` format. Not there yet: the GBA sound
-  channels, DMA transfers, OBJ rendering and cartridge save types other than
-  the SRAM window.
+  dispatch, a scanline PPU for modes 0-5 (tile and bitmap, OBJ sprites,
+  windows WIN0/WIN1/OBJWIN+WINOUT, BLDCNT colour special effects, mosaic),
+  DMA 0-3, the legacy sound channels and the FIFO Direct Sound, and HLE for
+  the BIOS SWIs the test ROMs use (Div, Sqrt, CpuSet, CpuFastSet,
+  VBlankIntrWait, and the LZ77/RL/Diff decompressors). Save states use the
+  `EZGBAST02` format. Cartridge saves: SRAM, Flash 64K/128K (with chip-ID
+  mode) and EEPROM 512B/8K (DMA3 bit-serial, promotes 512B → 8K).
+- **ARM7TDMI SingleStepTests.** All 9000 sample vectors pass (ARM + Thumb):
+  the prefetch queue, block-transfer writeback and user-bank rules, MSR/status
+  transfer, register-shifted operand PC bias, misaligned halfword loads, the
+  Booth multiply-carry model, and `r15` keep on a T-bit toggle.
 - **`--rom x.gba`** on the command line, with `--frames`, `--dump`,
   `--save-state` / `--load-state`, `--save-ram` and `--load-ram` as for Game
   Boy ROMs.

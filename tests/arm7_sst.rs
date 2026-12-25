@@ -138,7 +138,7 @@ impl<'a> Reader<'a> {
 
 fn load(path: &str) -> Vec<Case> {
     let data = std::fs::read(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
-    assert_eq!(&data[..8], b"EZGARM01");
+    assert_eq!(&data[..8], b"EZGARM01", "{path}: bad magic");
     let mut r = Reader { data: &data, at: 8 };
     let n = r.u32() as usize;
     let mut cases = Vec::with_capacity(n);
@@ -215,13 +215,12 @@ fn run_case(c: &Case) -> Result<(), Vec<String>> {
     }
     cpu.spsr = c.init.spsr;
     cpu.step(&mut bus);
-
-    let mut errs = Vec::new();
     if std::env::var_os("EZGB_ARM7_DBG").is_some() {
         eprintln!("dbg: r13={:08x} r14={:08x} r15={:08x} cpsr={:08x} mode={:02x}",
             cpu.r[13], cpu.r[14], cpu.r[15], cpu.cpsr, cpu.mode());
     }
     let (got_r, got_banked) = cpu.vector_snapshot();
+    let mut errs = Vec::new();
     compare("cpsr", cpu.cpsr, c.fin.cpsr, &mut errs);
     for (i, (&g, &w)) in got_r.iter().zip(c.fin.r.iter()).enumerate() {
         compare(&format!("r{i}"), g, w, &mut errs);
@@ -251,11 +250,9 @@ fn run_case(c: &Case) -> Result<(), Vec<String>> {
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
-#[test]
-fn arm7_sample_vectors() {
-    let path = "tests/data/arm7_sample.bin";
+/// Run every case of one fixture and report; returns failed count.
+fn run_fixture(path: &str, label: &str) -> (usize, usize, usize) {
     let cases = load(path);
-    assert!(cases.len() >= 500, "expected a sample of at least 500 cases");
     let mut bad = 0;
     let mut hist: std::collections::HashMap<(u32, u32, u32), u32> = std::collections::HashMap::new();
     for (i, c) in cases.iter().enumerate() {
@@ -293,14 +290,37 @@ fn arm7_sample_vectors() {
     for c in &cases { tot[(c.init.cpsr >> 5 & 1) as usize] += 1; }
     let passed = cases.len() - bad;
     eprintln!(
-        "arm7-sst: {} cases, {} failed, {} passed (ARM total {}, Thumb total {})",
+        "arm7-sst {label}: {} cases, {} failed, {} passed (ARM total {}, Thumb total {})",
         cases.len(), bad, passed, tot[0], tot[1]
     );
-    /// Raise this floor when a fix lands, never lower it.
+    (cases.len(), bad, passed)
+}
+
+#[test]
+fn arm7_sample_vectors() {
+    let path = "tests/data/arm7_sample.bin";
+    let (count, _bad, passed) = run_fixture(path, "sample");
+    assert!(count >= 500, "expected a sample of at least 500 cases");
+    // Raise this floor when a fix lands, never lower it.
     assert!(passed >= ARM7_FLOOR, "arm7 vectors regressed: {passed} passed, floor {ARM7_FLOOR}");
+}
+
+/// Runs the full 9000-case fixture when `EZGB_ARM7_BIN` points at it.
+/// Build it with `tools/arm7_to_bin.py <sst-dir> /tmp/arm7_full.bin 200`.
+#[test]
+fn arm7_full_vectors() {
+    let Some(path) = std::env::var_os("EZGB_ARM7_BIN").map(|p| p.to_string_lossy().into_owned()) else {
+        eprintln!("arm7-sst: EZGB_ARM7_BIN not set; skipping full fixture");
+        return;
+    };
+    let (_count, _bad, passed) = run_fixture(&path, "full");
+    assert!(passed >= ARM7_FULL_FLOOR, "arm7 full vectors regressed: {passed} passed, floor {ARM7_FULL_FLOOR}");
 }
 
 /// Lowest passing count this fixture is known to reach. Bump it when a fix
 /// lands, never lower it.
 const ARM7_FLOOR: usize = 900;
+
+/// Same for the 9000-case fixture (`EZGB_ARM7_BIN`). 9000/9000 observed.
+const ARM7_FULL_FLOOR: usize = 9000;
 
