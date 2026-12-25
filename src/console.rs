@@ -152,7 +152,7 @@ impl Console {
     pub fn battery(&self, now: u64) -> Option<Vec<u8>> {
         match self {
             Self::Gb(m) => m.cart.battery.then(|| m.cart.battery_data(now)),
-            Self::Gba(g) => g.bus.cart.has_save().then(|| g.bus.cart.sram.clone()),
+            Self::Gba(g) => (g.bus.cart.has_save() || g.bus.cart.clock.is_some()).then(|| g.bus.cart.battery_data(now)),
         }
     }
 
@@ -167,13 +167,31 @@ impl Console {
 
     /// The cartridge has a clock, which goes on while the game is off.
     pub fn has_clock(&self) -> bool {
-        matches!(self, Self::Gb(m) if m.cart.has_clock)
+        match self {
+            Self::Gb(m) => m.cart.has_clock,
+            Self::Gba(g) => g.bus.cart.clock.is_some(),
+        }
     }
 
     /// The game was away for this long: a clock in the cartridge went on.
     pub fn pass_time(&mut self, seconds: u64) {
-        if let Self::Gb(m) = self {
-            m.cart.run_seconds(seconds);
+        match self {
+            Self::Gb(m) => m.cart.run_seconds(seconds),
+            Self::Gba(g) => {
+                if let Some(clock) = &mut g.bus.cart.clock {
+                    clock.run_seconds(seconds);
+                }
+            }
+        }
+    }
+
+    /// A new game: a clock that knows the date is right. A Game Boy's only
+    /// counts days, from the first.
+    pub fn set_clock(&mut self, now: u64) {
+        if let Self::Gba(g) = self
+            && let Some(clock) = &mut g.bus.cart.clock
+        {
+            clock.set(now);
         }
     }
 
@@ -181,7 +199,7 @@ impl Console {
     pub fn load_battery(&mut self, data: &[u8], now: u64) -> Result<(), String> {
         match self {
             Self::Gb(m) => m.cart.load_battery_data(data, Some(now)),
-            Self::Gba(g) => g.bus.cart.load_save(data),
+            Self::Gba(g) => g.bus.cart.load_battery_data(data, now),
         }
     }
 }

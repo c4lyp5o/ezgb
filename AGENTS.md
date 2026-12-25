@@ -32,7 +32,7 @@ Guidance for AI coding agents working on ezgb, one of the ez* apps. Humans:
 - A cartridge with an unsupported mapper (anything but MBC1/2/3/5) is refused at load with a message naming the chip; never run it with the wrong banks.
 - Timing is scanline-driven, not dot-exact. Mid-line register writes are quantised to the CPU cycle that made them. Dot-exact PPU timing and the OAM-corruption bug are deliberate, open decisions; don't change the model without the owner.
 - CPU accuracy changes must keep the SingleStepTests SM83 vectors at 0 failed (sample 2,000 cases in the fixture; `EZGB_SM83_BIN` for all 500,000) and the save-state round trip byte-identical.
-- The Game Boy Advance core: `arm7` (ARM7TDMI, checked by `tests/arm7_sst.rs`; `EZGB_ARM7_BIN` for a full fixture), `gba` (bus, timers, DMA, frame loop), `gba_ppu`, `gba_sound`, `gba_bios` (the BIOS functions without a BIOS) and `gba_cart`. The `gba-tests` ROMs are the gate: `arm`, `thumb`, `memory`, `bios` and `save/*` must print "All tests passed".
+- The Game Boy Advance core: `arm7` (ARM7TDMI, checked by `tests/arm7_sst.rs`; `EZGB_ARM7_BIN` for a full fixture), `gba` (bus, timers, DMA, frame loop), `gba_ppu`, `gba_sound`, `gba_bios` (the BIOS functions without a BIOS), `gba_cart` and `gba_clock`. The `gba-tests` ROMs are the gate: `arm`, `thumb`, `memory`, `bios` and `save/*` must print "All tests passed".
 - The front ends (command line, window, Android) talk to `Console` (`src/console.rs`), never to `Machine` or `Gba`. A pad is `Pad`, the ten bits of `gba::key`; `gb_pad` narrows it for a Game Boy.
 - `android/` is its own Cargo workspace. `android/src/app.rs` has no Android in it, so test there. Build the APK with Gradle (see DEVELOPER.md).
 - Speed claims come from `cargo run --release --example bench`; compare with the old build side by side, at the same frame count.
@@ -43,5 +43,5 @@ Guidance for AI coding agents working on ezgb, one of the ez* apps. Humans:
 
 - Cheats: `src/cheat.rs` (GameShark and Game Genie for a Game Boy; CodeBreaker and plain addresses for a Game Boy Advance). `Console::set_cheats` applies them before every frame; a Game Genie code patches ROM reads with a compare check and never mutates the cartridge.
 - Files: `~/.config/ezgb/{saves,states,screens,cheats}/<whole ROM file name>…`, never next to the ROM. Saves and cheats under the older `<stem>` names are still read.
-- `Console::battery` includes the MBC3 clock with the time it was saved; `load_battery` moves the clock on.
+- `Console::battery` includes a cartridge's clock with the time it was saved; `load_battery` moves the clock on.
 - `--load-ram` loads the battery file before boot for both consoles; a Game Boy Advance save must have the matching size.

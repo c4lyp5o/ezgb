@@ -20,6 +20,7 @@ pub mod frame;
 pub mod gba;
 pub mod gba_bios;
 pub mod gba_cart;
+pub mod gba_clock;
 pub mod gba_ppu;
 pub mod gba_sound;
 pub mod machine;

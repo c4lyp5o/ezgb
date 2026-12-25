@@ -15,7 +15,7 @@ const PHASES: usize = 256;
 /// What the weights of one change add up to.
 const UNIT_BITS: u32 = 14;
 /// Output steps per level unit.
-const VOLUME: f32 = 16.0;
+const VOLUME: f32 = 12.0;
 /// How fast a constant level fades out, as the console's output capacitor does.
 const FADE: f32 = 0.0035;
 
@@ -173,7 +173,7 @@ mod tests {
         // 4,096 Hz. Its ninth harmonic, 36,864 Hz, would fold to 7,236 Hz.
         let s = square(512);
         let (note, folded) = (tone(&s, 4096.0), tone(&s, 7236.0));
-        assert!(note > 3500.0, "{note}");
+        assert!(note > 218.0 * f64::from(VOLUME), "{note}");
         assert!(folded < note / 500.0, "{folded} beside {note}");
     }
 
@@ -184,7 +184,8 @@ mod tests {
         b.advance(1 << 22);
         let mut out = Vec::new();
         b.drain_into(&mut out);
-        assert!(out[40] > 5000 && out[41] < -5000);
+        let loud = (312.0 * VOLUME) as i16;
+        assert!(out[40] > loud && out[41] < -loud);
         assert_eq!(out[out.len() - 2..], [0, 0]);
     }
 }

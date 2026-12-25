@@ -248,7 +248,6 @@ them.
 | *Not a code* | The code is for another kind of cheat device, or has a typing mistake: check for an O in place of a 0. See [Use cheat codes](#use-cheat-codes). |
 | A cheat does nothing | The code is for another version of the game, or it only counts from the start: choose **Reset game**. |
 | A save state no longer loads | It was made by an older ezgb. In-game saves still work. |
-| Pokémon Ruby, Sapphire or Emerald says *the internal battery has run dry* | ezgb has no clock for Game Boy Advance cartridges yet. The game plays on; only what depends on the time of day stands still. |
 | A Game Boy Advance game hangs or draws wrong | If you have a BIOS file of your own, try it: `ezgb --rom game.gba --bios gba_bios.bin --window`. |
 | Android: *App not installed* | An older ezgb signed with another key is on the phone. Uninstall it first. This deletes its saves. |
 | *No sound: none of pacat, pw-cat, aplay works here* (Linux) | Install your desktop's sound tools, for example `sudo apt install pulseaudio-utils`. |

@@ -99,6 +99,10 @@ A second machine lives beside the Game Boy one:
 - `gba_sound`: `Apu` for the four old channels, plus the two sample queues.
 - `gba_cart`: the header, SRAM, Flash 64K/128K and EEPROM 512 B/8 K. The save
   chip is found by the name the game's library left in the ROM.
+- `gba_clock`: the S-3511A clock behind three pins at 0x080000C4. What its
+  registers read as is copied into the ROM image when it changes, so ROM reads
+  need no check. It counts emulated time, and catches up on real time when a
+  battery file is loaded.
 - `gba_bios`: the BIOS functions (halts and waits, arithmetic, copies,
   decompressors, affine sets, RAM reset). `Gba::new(cart)` uses these and
   starts after the BIOS hand-off; `Gba::with_bios(cart, image)` runs a real
@@ -111,5 +115,5 @@ Game Boy and Game Boy Color: MBC1, MBC2, MBC3 (with RTC) and MBC5, DMG and
 CGB palettes, CGB double speed, WRAM banking, OAM DMA and HDMA, the serial port
 with nothing connected, the joypad. Game Boy Advance: all of the above. Not
 modelled: the Super Game Boy, link cables, the OAM bug, dot-exact PPU timing,
-and Game Boy Advance cartridge extras (clock, sensors, rumble). Unsupported
+and Game Boy Advance sensors and rumble. Unsupported
 mappers fail at load.

@@ -123,7 +123,7 @@ impl GbaSound {
                 }
             }
         }
-        if matches!(off, reg::CNT_H | 0x83 | reg::CNT_X) {
+        if matches!(off, reg::CNT_H | 0x83 | reg::CNT_X | reg::BIAS | 0x89) {
             self.mix();
         }
     }
@@ -162,7 +162,10 @@ impl GbaSound {
             (0..2).filter(|i| self.cnt_h >> bit >> (4 * i) & 1 != 0).map(|i| level(i as usize)).sum()
         };
         let quieter = [2, 1, 0, 0][usize::from(self.cnt_h & 3)];
-        self.apu.set_extra([side(9), side(8)], quieter);
+        // The converter has ten bits, and the bias says where in them silence is.
+        let silence = i32::from(self.bias & 0x3fe);
+        let limits = [-silence * 4, (0x3ff - silence) * 4];
+        self.apu.set_extra([side(9), side(8)], quieter, limits);
     }
 
     pub fn set_capture(&mut self, on: bool) {
@@ -285,9 +288,28 @@ mod tests {
         s.run(CLOCK_HZ / 1000);
         let out = sound(&mut s);
         let peak = |c: usize| out.iter().skip(c).step_by(2).copied().max().unwrap();
-        assert!(peak(0) > 20_000 && peak(1) == 0, "{} {}", peak(0), peak(1));
+        assert!(peak(0) > 15_000 && peak(1) == 0, "{} {}", peak(0), peak(1));
         s.write8(reg::CNT_X, 0);
         s.run(CLOCK_HZ / 2);
         assert_eq!(*sound(&mut s).last().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_sum_stays_in_the_converters_ten_bits() {
+        // The loudest sample, from one queue or from both on one side.
+        let peak = |cnt_h: u16| {
+            let mut s = on();
+            write16(&mut s, reg::CNT_H, cnt_h);
+            s.run(4000);
+            sound(&mut s);
+            s.write8(0xa0, 127);
+            s.write8(0xa4, 127);
+            s.timer_overflow(0);
+            s.run(CLOCK_HZ / 1000);
+            sound(&mut s).into_iter().map(i32::from).max().unwrap()
+        };
+        let (one, both) = (peak(0x0204), peak(0x220c));
+        assert!((one..=one + one / 50).contains(&both), "{one} {both}");
+        assert!(both < 32_000, "{both}: room for what the filter adds");
     }
 }

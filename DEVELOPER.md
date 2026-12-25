@@ -133,6 +133,7 @@ The Game Boy Advance's processor has the same: a sample of 900 cases in
 | `gba_ppu`, `gba_sound` | Its picture, a line at a time, and its two sample queues |
 | `gba_bios` | What the BIOS functions do, for when there is no BIOS image |
 | `gba_cart` | Its cartridge: ROM, SRAM, Flash and EEPROM |
+| `gba_clock` | The clock some of them have (S-3511A) |
 | `cheat` | GameShark, Game Genie and CodeBreaker codes, and a game's list of them |
 | `dispatch` | A macro that makes one function per opcode, so decoding is done when compiling |
 | `romzip` | Reading a ROM file, plain or from a zip (its own DEFLATE decoder and CRC-32) |
@@ -184,8 +185,9 @@ licensed Game Boy and Game Boy Color library. Any other mapper is refused when
 the game loads, with its number in the message.
 
 Game Boy Advance games run with SRAM, Flash (64 and 128 KiB) and EEPROM saves.
-Cartridge extras are not there yet: the clock of Pokémon Ruby, Sapphire and
-Emerald, tilt and light sensors, rumble.
+The clock of Pokémon Ruby, Sapphire and Emerald works; it runs on UTC, and the
+save file ends with the 16 bytes mGBA adds for it. Tilt and light sensors and
+rumble are not there yet.
 
 ### Accuracy
 
@@ -227,13 +229,24 @@ not model. Games rarely depend on it.
 Frames a second on one core of a small cloud server, without a window. A
 console makes 60.
 
-| Test ROM | Frames | 1.0.0 | Now |
+| Test ROM | Frames | Start of this work | Now |
 | --- | --- | --- | --- |
 | blargg cpu_instrs | 3,000 | 1,554 | 3,571 |
 | blargg dmg_sound | 3,000 | 1,604 | 6,000 |
 | gba-tests shades | 100 | 46 | 3,333 |
 | gba-tests arm | 100 | 50 | 2,500 |
 | gba-tests nes | 100 | 44 | 625 |
+
+Six games, their first seconds from power on:
+
+| Game | Frames | Start of this work | Now |
+| --- | --- | --- | --- |
+| Pokémon Red | 3,000 | 1,560 | 9,380 |
+| Pokémon Crystal | 3,000 | 1,270 | 5,660 |
+| Final Fantasy Tactics Advance | 400 | 51 | 548 |
+| Pokémon FireRed | 400 | 60 | 465 |
+| Pokémon Emerald | 400 | 54 | 392 |
+| Super Mario Advance 4 | 400 | 56 | 513 |
 
 Test ROMs draw little. The benchmark makes its own programs, with every
 layer, 128 sprites and sound on:

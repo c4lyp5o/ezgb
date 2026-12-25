@@ -1,7 +1,8 @@
 //! Game Boy Advance cartridge: the ROM image and the battery-backed save
-//! chips (SRAM, Flash 64K/128K, EEPROM 512 B/8 KiB).
+//! chips (SRAM, Flash 64K/128K, EEPROM 512 B/8 KiB), and the clock some have.
 
 use crate::cartridge::fnv1a;
+use crate::gba_clock::{Clock, FOOTER, REGISTERS};
 use crate::state::{Reader, Writer};
 
 /// The cartridge bus reaches 32 MiB.
@@ -32,6 +33,9 @@ pub struct GbaCart {
     eeprom_ready: u64,
     /// FNV-1a of the image, so save states never cross games.
     pub rom_id: u64,
+    pub clock: Option<Clock>,
+    /// The ROM where the clock's registers go.
+    beneath: [u8; REGISTERS.end - REGISTERS.start],
 }
 
 /// Which battery-backed chip the ROM declares in its save magic.
@@ -57,11 +61,17 @@ impl GbaCart {
         let game_code = String::from_utf8_lossy(&image[0xac..0xb0])
             .trim_end_matches(['\0', ' '])
             .to_string();
-        // The save library leaves its name in the ROM, at a word boundary.
+        // The save library leaves its name in the ROM, at a word boundary, and
+        // so does the clock's.
         let mut kind = SaveKind::None;
+        let mut clock = None;
         for word in image.as_chunks::<4>().0.windows(3) {
             let word = word.as_flattened();
-            kind = match word {
+            let found = match word {
+                _ if word.starts_with(b"SIIRTC_V") => {
+                    clock = Some(Clock::new());
+                    continue;
+                }
                 _ if word.starts_with(b"FLASH1M_V") => SaveKind::Flash128,
                 _ if word.starts_with(b"FLASH512_V") || word.starts_with(b"FLASH_V") => SaveKind::Flash64,
                 // 512 bytes or 8 KiB: its first use tells (`eeprom_ensure`).
@@ -69,11 +79,18 @@ impl GbaCart {
                 _ if word.starts_with(b"SRAM_V") || word.starts_with(b"SRAM_F_V") => SaveKind::Sram,
                 _ => continue,
             };
-            break;
+            // The first counts.
+            if kind == SaveKind::None {
+                kind = found;
+            }
         }
         let mut rom = image.to_vec();
         rom.resize(rom.len().next_multiple_of(4), 0);
         let sram = vec![0xff; save_size(kind)];
+        let mut beneath = [0; REGISTERS.end - REGISTERS.start];
+        if clock.is_some() {
+            beneath.copy_from_slice(&rom[REGISTERS]);
+        }
         Ok(Self {
             rom,
             sram,
@@ -88,6 +105,8 @@ impl GbaCart {
             eeprom_read_remain: 0,
             eeprom_ready: 0,
             rom_id: fnv1a(image),
+            clock,
+            beneath,
         })
     }
 
@@ -95,8 +114,33 @@ impl GbaCart {
         self.save_kind != SaveKind::None
     }
 
+    /// What the battery keeps, at `now` (seconds since 1970).
+    pub fn battery_data(&self, now: u64) -> Vec<u8> {
+        let mut out = self.sram.clone();
+        if let Some(clock) = &self.clock {
+            out.extend(clock.footer(now));
+        }
+        out
+    }
+
     /// Put a battery file back.
-    pub fn load_save(&mut self, data: &[u8]) -> Result<(), String> {
+    pub fn load_battery_data(&mut self, data: &[u8], now: u64) -> Result<(), String> {
+        // Save sizes are all multiples of 512.
+        let (ram, footer) = match data.split_last_chunk::<FOOTER>() {
+            Some((ram, footer)) if self.clock.is_some() && data.len() % 512 == FOOTER => (ram, Some(footer)),
+            _ => (data, None),
+        };
+        self.load_save(ram)?;
+        if let Some(clock) = &mut self.clock {
+            match footer {
+                Some(footer) => clock.load_footer(footer, now),
+                None => clock.set(now),
+            }
+        }
+        Ok(())
+    }
+
+    fn load_save(&mut self, data: &[u8]) -> Result<(), String> {
         // An EEPROM's size is only known once the game uses it.
         if self.save_kind == SaveKind::Eeprom512 && data.len() == 0x2000 {
             self.save_kind = SaveKind::Eeprom8k;
@@ -107,6 +151,27 @@ impl GbaCart {
         }
         self.sram.copy_from_slice(data);
         Ok(())
+    }
+
+    // ---- the clock's registers in the ROM --------------------------------
+
+    /// A halfword write to ROM.
+    pub fn write_rom(&mut self, addr: u32, value: u16) {
+        let at = addr as usize & 0x01ff_ffff;
+        if let Some(clock) = &mut self.clock
+            && REGISTERS.contains(&at)
+        {
+            clock.write(at, value as u8);
+            self.show_clock();
+        }
+    }
+
+    /// Put what the registers read as into the ROM image, so that reading
+    /// ROM needs no check.
+    fn show_clock(&mut self) {
+        if let Some(clock) = &self.clock {
+            self.rom[REGISTERS].copy_from_slice(&clock.registers().unwrap_or(self.beneath));
+        }
     }
 
     // ---- the save window (0x0E000000) ------------------------------------
@@ -329,6 +394,9 @@ impl GbaCart {
         w.u64(self.eeprom_ready);
         w.u32(self.sram.len() as u32);
         w.bytes(&self.sram);
+        if let Some(clock) = &self.clock {
+            clock.save(w);
+        }
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
@@ -345,6 +413,10 @@ impl GbaCart {
             return Err("save state RAM size does not match the cartridge".into());
         }
         self.sram = r.bytes(len)?.to_vec();
+        if let Some(clock) = &mut self.clock {
+            clock.load(r)?;
+        }
+        self.show_clock();
         Ok(())
     }
 
@@ -352,6 +424,10 @@ impl GbaCart {
     pub fn reset(&mut self) {
         (self.flash_mode, self.flash_unlock, self.flash_bank) = (0, 0, 0);
         (self.eeprom_cmd, self.eeprom_addr, self.eeprom_read_remain, self.eeprom_ready) = (0, 0, 0, 0);
+        if let Some(clock) = &mut self.clock {
+            clock.reset();
+        }
+        self.show_clock();
     }
 }
 

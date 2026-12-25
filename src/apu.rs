@@ -138,6 +138,8 @@ pub struct Apu {
     /// Game Boy Advance adds.
     level: [i32; 2],
     extra: [i32; 2],
+    /// The lowest and the highest level it can put out.
+    limits: [i32; 2],
     /// Right shift of the channels' level (the Game Boy Advance's 25-100%).
     quieter: u32,
 }
@@ -185,6 +187,7 @@ impl Apu {
             out: Blip::new(CLOCK_HZ),
             level: [0; 2],
             extra: [0; 2],
+            limits: [i32::MIN, i32::MAX],
             quieter: 0,
         };
         if model != Model::Agb {
@@ -668,6 +671,7 @@ impl Apu {
             now[0] += level * gain[0];
             now[1] += level * gain[1];
         }
+        let now = now.map(|v| v.clamp(self.limits[0], self.limits[1]));
         if now != self.level {
             if self.capture {
                 self.out.add(0, [now[0] - self.level[0], now[1] - self.level[1]]);
@@ -677,9 +681,9 @@ impl Apu {
     }
 
     /// The Game Boy Advance's own sound on top, and how much quieter (a right
-    /// shift) the four channels are beside it.
-    pub fn set_extra(&mut self, extra: [i32; 2], quieter: u32) {
-        (self.extra, self.quieter) = (extra, quieter);
+    /// shift) the four channels are beside it. The sum stays in `limits`.
+    pub fn set_extra(&mut self, extra: [i32; 2], quieter: u32, limits: [i32; 2]) {
+        (self.extra, self.quieter, self.limits) = (extra, quieter, limits);
         self.mix();
     }
 

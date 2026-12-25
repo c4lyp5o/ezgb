@@ -1026,6 +1026,7 @@ impl GbaBus {
             0x05 => put16(&mut self.palette, addr as usize & 0x3fe, value),
             0x06 => put16(&mut self.vram, vram_at(addr & !1), value),
             0x07 => put16(&mut self.oam, addr as usize & 0x3fe, value),
+            0x08 => self.cart.write_rom(addr & !1, value),
             0x0e | 0x0f => self.cart.write8(addr, value.rotate_right((addr & 1) * 8) as u8),
             _ => {}
         }
@@ -1352,6 +1353,9 @@ impl Gba {
             }
         }
         self.bus.sync_sound(self.bus.now);
+        if let Some(clock) = &mut self.bus.cart.clock {
+            clock.run(CYCLES_PER_FRAME);
+        }
     }
 
     /// Run one instruction, or skip to the next event while halted.
@@ -2153,6 +2157,41 @@ mod tests {
         for (addr, v) in [(0x5555, 0xaa), (0x2aaa, 0x55), (0x5555, command)] {
             m.bus.write8(0x0e00_0000 + addr, v);
         }
+    }
+
+    #[test]
+    fn a_clock_in_the_cartridge_shows_in_the_rom() {
+        let mut m = cart_with(b"SIIRTC_V001");
+        m.bus.cart.rom[0xc4..0xca].fill(0x5a);
+        let mut m = Gba::new(GbaCart::from_image(&m.bus.cart.rom).unwrap());
+        let registers = |m: &mut Gba| [0, 2, 4].map(|i| m.bus.read16(0x0800_00c4 + i));
+        assert_eq!(registers(&mut m), [0x5a5a; 3], "ROM until the game asks");
+        m.bus.write16(0x0800_00c8, 1);
+        m.bus.write32(0x0800_00c4, 0x0007_0000);
+        m.bus.write16(0x0800_00c4, 5);
+        assert_eq!(registers(&mut m), [5, 7, 1]);
+        for _ in 0..60 {
+            m.run_frame();
+        }
+        let footer = |m: &Gba| m.bus.cart.battery_data(0)[0x1_0000..].to_vec();
+        assert_eq!(footer(&m)[..8], [0, 1, 1, 6, 0, 0, 1, 0x40], "one second passed");
+        // It is part of a state, and shows again after one.
+        let state = m.save();
+        m.bus.write16(0x0800_00c8, 0);
+        assert_eq!(registers(&mut m), [0x5a5a; 3]);
+        m.load(&state).unwrap();
+        assert_eq!(registers(&mut m), [5, 7, 1]);
+        // The battery keeps it beside the save, and a save without is taken.
+        let file = m.bus.cart.battery_data(1_000_000_000);
+        m.bus.cart.load_battery_data(&file, 1_000_000_059).unwrap();
+        assert_eq!(footer(&m)[..7], [0, 1, 1, 6, 0, 1, 0]);
+        m.bus.cart.load_battery_data(&file[..0x1_0000], 1_000_000_000).unwrap();
+        assert_eq!(footer(&m)[..7], [0x01, 0x09, 0x09, 0, 0x01, 0x46, 0x40]);
+        assert!(m.bus.cart.load_battery_data(&file[..100], 0).is_err());
+        // No clock, no registers.
+        let mut m = gba();
+        m.bus.write16(0x0800_00c8, 1);
+        assert_eq!(m.bus.read16(0x0800_00c8), 0);
     }
 
     #[test]

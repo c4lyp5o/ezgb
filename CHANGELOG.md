@@ -28,7 +28,7 @@
   and plain addresses for Game Boy Advance games. In the menu, or `--cheat` on
   the command line.
 - **The cartridge clock goes on** while ezgb is closed, and is kept with the
-  save.
+  save, in Game Boy games and in Pokémon Ruby, Sapphire and Emerald.
 - **Pictures in step with the screen** on displays at a multiple of 60 Hz.
 - **Reset game** and **Quit** in the pause menu.
 - `--filter` applies to `--dump` and `--window`; `--load-ram` works.
@@ -38,8 +38,8 @@
   one did not wake a sleeping game.
 - **The window played no sound.**
 - **Sound.** Every channel follows the chip: all of blargg's `dmg_sound` and
-  `cgb_sound` tests pass. Pitch no longer drifts, and high notes no longer
-  whistle.
+  `cgb_sound` tests pass. Pitch no longer drifts, high notes no longer
+  whistle, and loud Game Boy Advance music is no rougher than on the console.
 - **Pictures.** Sprite order, the window's own line counter, Game Boy Color
   map priorities and palettes, and the LY=LYC interrupt.
 - **Game Boy Color** speed switch, memory banks, and HBlank and general DMA.

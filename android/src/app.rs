@@ -308,6 +308,7 @@ impl App {
         // First, as it may be this very game that is running.
         self.keep_place();
         let battery = self.store.battery(rom);
+        m.set_clock(unix_time());
         let mut keep = true;
         let loaded = match std::fs::read(&battery) {
             Ok(data) => m.load_battery(&data, unix_time()),

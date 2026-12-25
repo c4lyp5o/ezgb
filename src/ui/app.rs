@@ -242,6 +242,7 @@ impl App {
         let mut machine = Console::from_image(path, &bytes)?;
         self.leave_game()?;
         // A save or list that cannot be read must not be replaced by an empty one.
+        machine.set_clock(unix_time());
         let file = file_for(&self.home, "saves", path, ".sav");
         if let Some(data) = read_kept(&file, path)? {
             match machine.load_battery(&data, unix_time()) {
