@@ -141,10 +141,12 @@ impl Arm7 {
         }
     }
 
-    /// Write R15 (branch). Clears the alignment bits for the current state.
+    /// Write R15 (branch). A data-written PC keeps its low bits (the next
+    /// fetch masks them, but the architectural R15 the vectors compare is the
+    /// raw value); the Thumb state keeps only bit 0 clear.
     #[inline]
     pub fn branch(&mut self, addr: u32) {
-        self.r[15] = if self.thumb() { addr & !1 } else { addr & !3 };
+        self.r[15] = if self.thumb() { addr & !1 } else { addr };
         // A PC write flushes the prefetch queue.
         self.pipe_valid = false;
     }
@@ -280,6 +282,10 @@ impl Arm7 {
         if self.mode() == MODE_FIQ {
             self.swap_fiq();
         } else {
+            // Save the (possibly just-loaded) user pair back, then restore
+            // the mode's own pair.
+            self.r_user[0] = self.r[13];
+            self.r_user[1] = self.r[14];
             let mode = self.mode();
             self.load_bank(mode);
         }
@@ -735,7 +741,12 @@ impl Arm7 {
             let spsr = instr & (1 << 22) != 0;
             let rd = ((instr >> 12) & 0xf) as usize;
             let v = if spsr { self.get_spsr() } else { self.cpsr };
-            if rd != 15 {
+            if rd == 15 {
+                // MRS to PC: NBA's SetReg writes state.r15 = v then its
+                // trailing += 4 moves on, which in this core's fetch-pointer
+                // model is a branch to (v - 4) for the vectors' +8 snapshot.
+                self.branch(v.wrapping_sub(4));
+            } else {
                 self.r[rd] = v;
             }
             return;
@@ -882,7 +893,8 @@ impl Arm7 {
         let offset = if i {
             (((instr >> 8) & 0xf) << 4) | (instr & 0xf)
         } else {
-            self.reg((instr & 0xf) as usize) & 0xff
+            // The register offset is the whole Rm (not masked to 8 bits).
+            self.reg((instr & 0xf) as usize)
         };
         let base = self.reg(rn);
         let addr = if u { base.wrapping_add(offset) } else { base.wrapping_sub(offset) };
@@ -890,16 +902,17 @@ impl Arm7 {
         if l {
             let value = match sh {
                 1 => {
-                    let v = bus.read16(use_addr & !1) as u32;
+                    let v = bus.read16(use_addr) as u32;
                     // Misaligned LDRH rotates right by 8.
                     if use_addr & 1 != 0 { v.rotate_right(8) } else { v }
                 }
                 2 => bus.read8(use_addr) as i8 as i32 as u32,   // LDRSB
                 3 => {
-                    // GBATEK: a misaligned LDRSH behaves like LDRSB, reading
-                    // and sign-extending the byte at the address.
+                    // Misaligned LDRSH reads the halfword at the address,
+                    // rotates it right by 8 and sign-extends the low byte.
                     if use_addr & 1 != 0 {
-                        bus.read8(use_addr) as i8 as i32 as u32
+                        let v = (bus.read16(use_addr) as u32).rotate_right(8);
+                        (v as u8 as i8) as i32 as u32
                     } else {
                         bus.read16(use_addr) as i16 as i32 as u32
                     }
@@ -927,6 +940,120 @@ impl Arm7 {
         }
     }
 
+    /// Booth sign-extension factor: (s32)(v << sh) >> sh, as a u32 bit pattern.
+    fn booth_factor(v: u32, sh: u32) -> u32 {
+        (v.wrapping_shl(sh) as i32 >> sh) as u32
+    }
+
+    /// Whether the multiply tick loop ran to completion (NBA's TickMultiply:
+    /// it stops early when the remaining multiplier is all-zero or, for the
+    /// signed variant, all-ones; it is "full" only if the mask ran off).
+    fn tick_full(multiplier: u32, signed: bool) -> bool {
+        let mut mask: u32 = 0xffff_ff00;
+        let mut m = multiplier;
+        loop {
+            m &= mask;
+            if m == 0 {
+                break;
+            }
+            if signed && m == mask {
+                break;
+            }
+            mask = mask.wrapping_shl(8);
+            if mask == 0 {
+                break;
+            }
+        }
+        mask == 0
+    }
+
+    /// Carry for a short (32-bit) multiply/logical-add, NBA model:
+    /// full ticks use the simple top-bits rule, otherwise the carry-save
+    /// Booth loop.
+    fn multiply_carry_short(lhs: u32, rhs: u32, accum: u32) -> bool {
+        if Self::tick_full(rhs, true) {
+            (rhs >> 30) == 2
+        } else {
+            Self::multiply_carry_lo(lhs, rhs, accum)
+        }
+    }
+
+    /// Carry for a long multiply: full ticks use the Hi reduction, otherwise
+    /// the Lo carry-save loop on the low half.
+    fn multiply_carry_long(
+        lhs: u32,
+        rhs: u32,
+        accum_hi: u32,
+        accum_lo: u32,
+        signed: bool,
+    ) -> bool {
+        if Self::tick_full(rhs, signed) {
+            Self::multiply_carry_hi(lhs, rhs, accum_hi, signed)
+        } else {
+            Self::multiply_carry_lo(lhs, rhs, accum_lo)
+        }
+    }
+
+    /// NBA MultiplyCarryLo: bit 31 of the carry-save adder's final carry.
+    fn multiply_carry_lo(multiplicand_in: u32, multiplier: u32, mut accum: u32) -> bool {
+        let multiplicand = multiplicand_in | 1;
+        let mut booth = Self::booth_factor(multiplier, 31);
+        let mut carry = multiplicand.wrapping_mul(booth);
+        let mut sum = carry.wrapping_add(accum);
+        let mut shift: i32 = 29;
+        loop {
+            for _ in 0..4 {
+                let next = if shift >= 0 {
+                    Self::booth_factor(multiplier, shift as u32)
+                } else {
+                    Self::booth_factor(multiplier, 0)
+                };
+                let factor = next.wrapping_sub(booth);
+                booth = next;
+                let addend = multiplicand.wrapping_mul(factor);
+                accum ^= carry ^ addend;
+                sum = sum.wrapping_add(addend);
+                carry = sum.wrapping_sub(accum);
+                shift -= 2;
+            }
+            if booth == multiplier {
+                break;
+            }
+            shift = 29;
+        }
+        carry >> 31 != 0
+    }
+
+    /// NBA MultiplyCarryHi: only the last three Booth iterations matter.
+    fn multiply_carry_hi(multiplicand_in: u32, multiplier_in: u32, accum_hi: u32, signed: bool) -> bool {
+        let (mut multiplicand, mut multiplier) = if signed {
+            (
+                (multiplicand_in as i32 >> 6) as u32,
+                (multiplier_in as i32 >> 26) as u32,
+            )
+        } else {
+            (multiplicand_in >> 6, multiplier_in >> 26)
+        };
+        multiplicand |= 1;
+        let carry = (!accum_hi) & 0x2000_0000;
+        let mut accum = accum_hi.wrapping_sub(0x0800_0000);
+        let booth0 = Self::booth_factor(multiplier, 27);
+        let booth1 = Self::booth_factor(multiplier, 29);
+        let booth2 = Self::booth_factor(multiplier, 31);
+        let factor0 = multiplier.wrapping_sub(booth0);
+        let factor1 = booth0.wrapping_sub(booth1);
+        let factor2 = booth1.wrapping_sub(booth2);
+        let addend = multiplicand.wrapping_mul(factor2);
+        accum = accum.wrapping_sub(addend & 0x1000_0000);
+        let addend = multiplicand.wrapping_mul(factor1);
+        accum = accum.wrapping_sub(addend & 0x4000_0000);
+        let mut sum = accum.wrapping_add(addend & 0x2000_0000);
+        accum = accum.wrapping_sub(carry);
+        let addend = multiplicand.wrapping_mul(factor0);
+        sum = sum.wrapping_add(addend & 0x4000_0000);
+        (sum ^ accum) >> 31 != 0
+    }
+
     fn arm_multiply_swap(&mut self, bus: &mut impl ArmBus, instr: u32) {
         if instr & (1 << 24) != 0 {
             // Swap.
@@ -934,7 +1061,10 @@ impl Arm7 {
             let rn = ((instr >> 16) & 0xf) as usize;
             let rd = ((instr >> 12) & 0xf) as usize;
             let rm = (instr & 0xf) as usize;
-            let addr = self.reg(rn);
+            // NBA's swap adds 4 to r15 before reading its operands, so R15
+            // reads as PC+12.
+            let pc12 = self.r[15].wrapping_add(8);
+            let addr = if rn == 15 { pc12 } else { self.reg(rn) };
             let value = if byte {
                 bus.read8(addr) as u32
             } else {
@@ -943,14 +1073,17 @@ impl Arm7 {
                 let v = bus.read32(addr & !3);
                 v.rotate_right((addr & 3) * 8)
             };
-            let src = self.reg(rm);
+            let src = if rm == 15 { pc12 } else { self.reg(rm) };
             if byte {
                 bus.write8(addr, src as u8);
             } else {
                 bus.write32(addr & !3, src);
             }
-            // Rd is written last (with the original memory value).
-            if rd != 15 {
+            // Rd is written last (with the original memory value); a PC
+            // destination branches.
+            if rd == 15 {
+                self.branch(value);
+            } else {
                 self.r[rd] = value;
             }
         } else if instr & 0x0f00_00f0 == 0x0000_0090 {
@@ -965,37 +1098,52 @@ impl Arm7 {
             let rm = (instr & 0xf) as usize;
             let signed = instr & (1 << 22) != 0;
             let long = instr & (1 << 23) != 0;
+            // NBA reads every operand (including the accumulate) after its
+            // r15 += 4 through GetReg, so R15 reads as PC+12.
+            // NBA reads every multiply operand after its r15 += 4, i.e. R15
+            // reads as instruction+12. Our fetch pointer was already bumped
+            // by step_arm, so reg() gives +8; add the extra 4 here.
+            let lhs_v = if rm == 15 { self.r[15].wrapping_add(8) } else { self.reg(rm) };
+            let rhs_v = if rs == 15 { self.r[15].wrapping_add(8) } else { self.reg(rs) };
+            let acc_v = if a {
+                if rn == 15 { self.r[15].wrapping_add(8) } else { self.reg(rn) }
+            } else { 0 };
+            let acc_hi_v = if a && long {
+                if rd == 15 { self.r[15].wrapping_add(8) } else { self.reg(rd) }
+            } else { 0 };
             if long {
                 let (lo, hi) = if signed {
-                    let prod = (self.reg(rm) as i32 as i64) * (self.reg(rs) as i32 as i64);
+                    let prod = (lhs_v as i32 as i64) * (rhs_v as i32 as i64);
                     (prod as u64, (prod >> 32) as u32)
                 } else {
-                    let prod = (self.reg(rm) as u64) * (self.reg(rs) as u64);
+                    let prod = (lhs_v as u64) * (rhs_v as u64);
                     (prod & 0xffff_ffff, (prod >> 32) as u32)
                 };
                 let lo32 = lo as u32;
                 // RdHi is bits 19-16 (here `rd`), RdLo is bits 15-12 (`rn`).
                 let (acc_lo, acc_hi) = if a {
-                    let sum = lo32 as u64 + self.r[rn] as u64;
-                    (sum as u32, hi.wrapping_add(self.r[rd]).wrapping_add((sum >> 32) as u32))
+                    let sum = lo32 as u64 + acc_v as u64;
+                    (sum as u32, hi.wrapping_add(acc_hi_v).wrapping_add((sum >> 32) as u32))
                 } else {
                     (lo32, hi)
                 };
-                self.r[rn] = acc_lo;
-                self.r[rd] = acc_hi;
+                self.set_reg(rn, acc_lo);
                 if s {
                     // Long multiplies: N = bit 63 (RdHi bit 31), Z = the whole
-                    // 64-bit result is zero.
+                    // 64-bit result is zero, C from the Booth carry model.
                     self.set_flag(N, acc_hi & N != 0);
                     self.set_flag(Z, acc_lo == 0 && acc_hi == 0);
+                    self.set_flag(C, Self::multiply_carry_long(lhs_v, rhs_v, acc_hi_v, acc_v, signed));
                 }
+                self.set_reg(rd, acc_hi);
             } else {
-                let prod = self.reg(rm).wrapping_mul(self.reg(rs));
-                let res = if a { prod.wrapping_add(self.reg(rn)) } else { prod };
-                self.r[rd] = res;
+                let prod = lhs_v.wrapping_mul(rhs_v);
+                let res = if a { prod.wrapping_add(acc_v) } else { prod };
                 if s {
                     self.set_nz(res);
+                    self.set_flag(C, Self::multiply_carry_short(lhs_v, rhs_v, acc_v));
                 }
+                self.set_reg(rd, res);
             }
         } else {
             // Not actually multiply/swap: it is a data processing register-shift.
@@ -1020,6 +1168,14 @@ impl Arm7 {
         } else {
             instr & 0xfff
         };
+        // NBA reads the base (GetReg) *before* its r15 += 4, so Rn=R15 sees
+        // PC+8; the writeback SetReg(base, GetReg(base)+offset) then runs
+        // after r15 += 4 was *not* applied to GetReg... in fact NBA does it
+        // after `state.r15 += 4` for transfers? No: ARM_SingleDataTransfer
+        // adds 4 before the transfer, but the writeback uses GetReg(base)
+        // again, which re-reads state.r15 = old+4, giving +12 semantics.
+        // The vectors show the writeback lands at arch(base+8+offset), i.e.
+        // internal fetch pointer (base+offset): use_addr as computed here.
         let base = self.reg(rn);
         let addr = if u { base.wrapping_add(offset) } else { base.wrapping_sub(offset) };
         let use_addr = if p { addr } else { base };
@@ -1030,8 +1186,15 @@ impl Arm7 {
                 // Unaligned LDR rotates by the byte offset.
                 bus.read32(use_addr & !3).rotate_right((use_addr & 3) * 8)
             };
-            if (!p || w) && rn != 15 {
-                self.r[rn] = addr;
+            if !p || w {
+                // Writeback: NBA's SetReg(base, GetReg(base)+offset) re-reads
+                // R15 after its += 4, so an Rn=R15 writeback lands 4 bytes
+                // past the architectural address in our fetch-pointer model.
+                if rn == 15 {
+                    self.branch(addr.wrapping_add(4));
+                } else {
+                    self.r[rn] = addr;
+                }
             }
             self.set_reg(rd, value);
         } else {
@@ -1045,8 +1208,12 @@ impl Arm7 {
                 // and the 8-bit save bus keeps only the low byte).
                 bus.write32(use_addr, value);
             }
-            if (!p || w) && rn != 15 {
-                self.r[rn] = addr;
+            if !p || w {
+                if rn == 15 {
+                    self.branch(addr.wrapping_add(4));
+                } else {
+                    self.r[rn] = addr;
+                }
             }
         }
     }
@@ -1096,12 +1263,18 @@ impl Arm7 {
             self.enter_user_bank();
         }
         if l {
-            // If the base is in the list and we're loading, its new value is
-            // the loaded one (unless writeback: v4 says unpredictable).
+            // NBA order: at the first slot the writeback is applied, then
+            // each register (including the base, if listed) is overwritten
+            // with its loaded value.
+            let mut first_done = false;
             for reg in 0..16 {
                 if list & (1 << reg) != 0 {
                     let v = bus.read32(cur & !3);
                     cur = cur.wrapping_add(4);
+                    if w && !first_done && rn != 15 {
+                        self.r[rn] = new_base;
+                    }
+                    first_done = true;
                     if reg == 15 {
                         if s {
                             // Return from exception: CPSR = SPSR.
@@ -1114,8 +1287,11 @@ impl Arm7 {
                     }
                 }
             }
-            if w && rn != 15 && !(list & (1 << rn) != 0) {
+            if w && !first_done && rn != 15 {
                 self.r[rn] = new_base;
+            }
+            if w && rn == 15 {
+                self.branch(new_base.wrapping_add(4));
             }
             if user_bank {
                 self.leave_user_bank();
@@ -1130,7 +1306,7 @@ impl Arm7 {
                     // STM stores PC+12 when the list contains R15.
                     let v = if reg == 15 {
                         self.r[15].wrapping_add(8)
-                    } else if reg == rn && base_in_list && !first_in_list {
+                    } else if reg == rn && base_in_list && !first_in_list && w {
                         new_base
                     } else {
                         self.reg(reg)
@@ -1373,7 +1549,7 @@ impl Arm7 {
                     }
                     5 => {
                         // LDRH: bit0 misalignment rotates right by 8.
-                        let v = bus.read16(addr & !1) as u32;
+                        let v = bus.read16(addr) as u32;
                         self.r[rd] = if addr & 1 != 0 { v.rotate_right(8) } else { v };
                     }
                     6 => {
@@ -1381,9 +1557,11 @@ impl Arm7 {
                         self.r[rd] = bus.read8(addr) as u32;
                     }
                     _ => {
-                        // LDSH (sign-extend); misaligned behaves like LDSB.
+                        // LDSH: misaligned reads the halfword, rotates right
+                        // by 8 and sign-extends the low byte.
                         if addr & 1 != 0 {
-                            self.r[rd] = bus.read8(addr) as i8 as i32 as u32;
+                            let v = (bus.read16(addr) as u32).rotate_right(8);
+                            self.r[rd] = (v as u8 as i8) as i32 as u32;
                         } else {
                             self.r[rd] = bus.read16(addr) as i16 as i32 as u32;
                         }
@@ -1422,7 +1600,7 @@ impl Arm7 {
                 let rd = (instr & 7) as usize;
                 let addr = self.r[rb].wrapping_add(imm5 * 2);
                 if load {
-                    let v = bus.read16(addr & !1) as u32;
+                    let v = bus.read16(addr) as u32;
                     // Thumb halfword load: bit0 misalignment rotates right by 8.
                     self.r[rd] = if addr & 1 != 0 { v.rotate_right(8) } else { v };
                 } else {
