@@ -257,8 +257,17 @@ impl GbaBus {
                 }
             }
             0x0e | 0x0f => {
-                let off = self.flash_byte_addr(addr);
-                self.cart.sram[(off as usize).min(self.cart.sram.len() - 1)]
+                // Flash chip-ID mode (command 0x90): offset 0 is the maker ID
+                // and offset 1 the device ID (MX29L010: 0xC2 / 0x09).
+                if self.flash_mode == 4 && self.is_flash() {
+                    match addr & 1 {
+                        0 => 0xc2,
+                        _ => 0x09,
+                    }
+                } else {
+                    let off = self.flash_byte_addr(addr);
+                    self.cart.sram[(off as usize).min(self.cart.sram.len() - 1)]
+                }
             }
             _ => 0xff,
         }
@@ -335,6 +344,7 @@ impl GbaBus {
             0xA0 => self.flash_mode = 1,
             0x80 => self.flash_mode = 2,
             0xB0 => self.flash_mode = 3,
+            0x90 => self.flash_mode = 4,
             0x10 => {
                 if self.flash_mode == 2 {
                     self.cart.sram.fill(0xff);
@@ -907,7 +917,150 @@ impl Gba {
                 let cnt = self.cpu.r[2];
                 self.cpu_fast_set(src, dst, cnt);
             }
+            0x11 | 0x12 => {
+                // LZ77UnCompWram (0x11) / LZ77UnCompVram (0x12)
+                let src = self.cpu.r[0];
+                let dst = self.cpu.r[1];
+                self.lz77_uncomp(src, dst, x == 0x12);
+            }
+            0x14 | 0x15 => {
+                // RLUnCompWram (0x14) / RLUnCompVram (0x15)
+                let src = self.cpu.r[0];
+                let dst = self.cpu.r[1];
+                self.rl_uncomp(src, dst, x == 0x15);
+            }
+            0x16 | 0x17 => {
+                // Diff8bitUnFilterWram (0x16) / Diff8bitUnFilterVram (0x17)
+                let src = self.cpu.r[0];
+                let dst = self.cpu.r[1];
+                self.diff8_unfilter(src, dst, x == 0x17);
+            }
+            0x18 => {
+                // Diff16bitUnFilter
+                let src = self.cpu.r[0];
+                let dst = self.cpu.r[1];
+                self.diff16_unfilter(src, dst);
+            }
             _ => {}
+        }
+    }
+
+    /// Write a block of bytes to `dst`, honouring VRAM's 16-bit bus (halfword
+    /// stores, so a byte never gets duplicated across the pair).
+    fn write_bulk(&mut self, dst: u32, data: &[u8], vram: bool) {
+        if vram {
+            let mut i = 0;
+            while i < data.len() {
+                let lo = data[i] as u16;
+                let hi = if i + 1 < data.len() { data[i + 1] as u16 } else { 0 };
+                self.bus.write16(dst.wrapping_add(i as u32), lo | (hi << 8));
+                i += 2;
+            }
+        } else {
+            for (i, &b) in data.iter().enumerate() {
+                self.bus.write8(dst.wrapping_add(i as u32), b);
+            }
+        }
+    }
+
+    /// GBA BIOS LZ77 (SWI 11h/12h; header 0x10). Flag bits are read MSB first;
+    /// a back-reference block is two bytes, `b0 = len-3 << 4 | disp>>8` and
+    /// `b1 = disp & 0xff`, copying `len+3` bytes from `disp+1` back. Back-refs
+    /// may overlap their own output.
+    fn lz77_uncomp(&mut self, src: u32, dst: u32, vram: bool) {
+        let hdr = self.bus.read32(src);
+        let size = (hdr >> 8) & 0x00ff_ffff;
+        let mut out = Vec::with_capacity(size as usize);
+        let mut p = src.wrapping_add(4);
+        while out.len() < size as usize {
+            let flags = self.bus.read8(p);
+            p = p.wrapping_add(1);
+            for bit in 0..8 {
+                if out.len() >= size as usize {
+                    break;
+                }
+                if flags & (0x80 >> bit) == 0 {
+                    out.push(self.bus.read8(p));
+                    p = p.wrapping_add(1);
+                } else {
+                    let b0 = self.bus.read8(p) as u32;
+                    let b1 = self.bus.read8(p.wrapping_add(1)) as u32;
+                    p = p.wrapping_add(2);
+                    let len = ((b0 >> 4) + 3) as usize;
+                    let disp = (((b0 & 0x0f) << 8) | b1) as usize + 1;
+                    for _ in 0..len {
+                        if out.len() >= size as usize || disp > out.len() {
+                            break;
+                        }
+                        let b = out[out.len() - disp];
+                        out.push(b);
+                    }
+                }
+            }
+        }
+        self.write_bulk(dst, &out, vram);
+    }
+
+    /// GBA BIOS run-length (header 0x30).
+    fn rl_uncomp(&mut self, src: u32, dst: u32, vram: bool) {
+        let src = src & !3;
+        let hdr = self.bus.read32(src);
+        let size = (hdr >> 8) & 0x00ff_ffff;
+        let mut out = Vec::with_capacity(size as usize);
+        let mut p = src.wrapping_add(4);
+        while out.len() < size as usize {
+            let flag = self.bus.read8(p);
+            p = p.wrapping_add(1);
+            if flag & 0x80 == 0 {
+                let len = (flag & 0x7f) as usize + 1;
+                for _ in 0..len {
+                    if out.len() >= size as usize { break; }
+                    out.push(self.bus.read8(p));
+                    p = p.wrapping_add(1);
+                }
+            } else {
+                let len = (flag & 0x7f) as usize + 3;
+                let v = self.bus.read8(p);
+                p = p.wrapping_add(1);
+                for _ in 0..len {
+                    if out.len() >= size as usize { break; }
+                    out.push(v);
+                }
+            }
+        }
+        self.write_bulk(dst, &out, vram);
+    }
+
+    /// GBA BIOS 8-bit delta filter (header 0x81).
+    fn diff8_unfilter(&mut self, src: u32, dst: u32, vram: bool) {
+        let src = src & !3;
+        let hdr = self.bus.read32(src);
+        let size = (hdr >> 8) & 0x00ff_ffff;
+        let mut out = Vec::with_capacity(size as usize);
+        let mut acc = 0u8;
+        let mut p = src.wrapping_add(4);
+        for _ in 0..size {
+            acc = acc.wrapping_add(self.bus.read8(p));
+            p = p.wrapping_add(1);
+            out.push(acc);
+        }
+        self.write_bulk(dst, &out, vram);
+    }
+
+    /// GBA BIOS 16-bit delta filter (header 0x82).
+    fn diff16_unfilter(&mut self, src: u32, dst: u32) {
+        let src = src & !3;
+        let hdr = self.bus.read32(src);
+        let size = (hdr >> 8) & 0x00ff_ffff;
+        let mut acc = 0u16;
+        let mut p = src.wrapping_add(4);
+        let mut n = 0u32;
+        while n + 2 <= size {
+            let d = self.bus.read16(p);
+            p = p.wrapping_add(2);
+            acc = acc.wrapping_add(d);
+            self.bus.write16(dst.wrapping_add(n), acc);
+            n += 2;
         }
     }
 
@@ -2004,5 +2157,62 @@ mod tests {
         // Repeat keeps it enabled; source re-reads the same first word.
         assert_eq!(gba.bus.io[((0x0ba) / 2) as usize] & 0x8000, 0x8000);
         assert_ne!(gba.bus.io[(io::IF / 2) as usize] & irq::DMA0, 0);
+    }
+
+    fn flash_cart() -> GbaCart {
+        let mut rom = vec![0u8; 0x200];
+        // A FLASH1M_V103 signature makes GbaCart::from_image pick Flash128.
+        rom[0x100..0x100 + 12].copy_from_slice(b"FLASH1M_V103");
+        GbaCart::from_image(&rom)
+    }
+
+    #[test]
+    fn flash_read_id_mode_answers_the_chip_id() {
+        let mut gba = Gba::new(flash_cart());
+        assert_eq!(gba.bus.cart.save_kind, SaveKind::Flash128);
+        // AA 55 90 unlock + Read ID, the sequence agb_flash.c sends.
+        gba.bus.write8(0x0e00_5555, 0xaa);
+        gba.bus.write8(0x0e00_2aaa, 0x55);
+        gba.bus.write8(0x0e00_5555, 0x90);
+        assert_eq!(gba.bus.read8(0x0e00_0000), 0xc2);
+        assert_eq!(gba.bus.read8(0x0e00_0001), 0x09);
+        // 0xF0 leaves ID mode and the window reads the chip again.
+        gba.bus.write8(0x0e00_5555, 0xaa);
+        gba.bus.write8(0x0e00_2aaa, 0x55);
+        gba.bus.write8(0x0e00_5555, 0xf0);
+        assert_eq!(gba.bus.read8(0x0e00_0000), 0xff);
+    }
+
+    #[test]
+    fn lz77_uncomp_writes_to_vram_and_handles_overlap() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        // Header 0x10, size 7: flags 0b0100_0000 → bit7=0 literal 'A'; bit6=1
+        // back-ref with word b0=0x40 (len+3=6, disp hi 0), b1=0x00 (disp 0 ⇒
+        // distance 1). The copy overlaps its own output, which the
+        // decompressor must allow.
+        let data: [u8; 8] = [0x10, 0x07, 0x00, 0x00, 0b0100_0000, b'A', 0x40, 0x00];
+        for (i, &b) in data.iter().enumerate() {
+            gba.bus.write8(0x0200_0000 + i as u32, b);
+        }
+        gba.cpu.r[0] = 0x0200_0000;
+        gba.cpu.r[1] = 0x0600_0000;
+        gba.handle_swi(0x12);
+        let got: Vec<u8> = (0..7).map(|i| gba.bus.vram[i]).collect();
+        assert_eq!(got, b"AAAAAAA");
+    }
+
+    #[test]
+    fn rl_uncomp_expands_runs_and_literals() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        // Header 0x30, size 6: literal run "AB" (flag 0x01), then a 4-byte run of 'C' (flag 0x81).
+        let data: [u8; 9] = [0x30, 0x06, 0x00, 0x00, 0x01, b'A', b'B', 0x81, b'C'];
+        for (i, &b) in data.iter().enumerate() {
+            gba.bus.write8(0x0200_0000 + i as u32, b);
+        }
+        gba.cpu.r[0] = 0x0200_0000;
+        gba.cpu.r[1] = 0x0200_0100;
+        gba.handle_swi(0x14);
+        let got: Vec<u8> = (0..6).map(|i| gba.bus.ewram[0x100 + i]).collect();
+        assert_eq!(got, b"ABCCCC");
     }
 }
