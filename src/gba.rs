@@ -58,6 +58,22 @@ pub mod io {
     pub const BG2PA: u32 = 0x020;
     /// Affine reference points: BG2X (two 16-bit halves), BG2Y, then BG3.
     pub const BG2X: u32 = 0x028;
+    /// Window 0/1 horizontal and vertical ranges (u16 each).
+    pub const WIN0H: u32 = 0x040;
+    pub const WIN1H: u32 = 0x042;
+    pub const WIN0V: u32 = 0x044;
+    pub const WIN1V: u32 = 0x046;
+    /// Inside-window layer enables (bit per BG/OBJ), and the same for the
+    /// windows' outside region.
+    pub const WININ: u32 = 0x048;
+    pub const WINOUT: u32 = 0x04a;
+    /// Mosaic sizes (BG and OBJ, 4 bits each).
+    pub const MOSAIC: u32 = 0x04c;
+    /// Colour special effects: BLDCNT (targets + mode), BLDALPHA (EVA/EVB),
+    /// BLDY (fade amount).
+    pub const BLDCNT: u32 = 0x050;
+    pub const BLDALPHA: u32 = 0x052;
+    pub const BLDY: u32 = 0x054;
     pub const DMA0SAD: u32 = 0x0b0;
     pub const DMA0DAD: u32 = 0x0b4;
     pub const DMA0CNT_L: u32 = 0x0b8;
@@ -746,6 +762,18 @@ pub struct Gba {
     pub affine_y: [i32; 2],
 }
 
+/// One dot of a layer buffer: 15-bit BGR555 colour (converted at the end),
+/// whether a pixel was drawn, its priority and (for OBJ) sprite index and
+/// semi-transparent mode flag.
+#[derive(Clone, Copy, Default)]
+struct LayerPixel {
+    bgr: u16,
+    set: bool,
+    prio: u8,
+    semi: bool,
+    idx: u8,
+}
+
 impl Gba {
     pub fn new(cart: GbaCart) -> Self {
         Self::with_bios(cart, Vec::new())
@@ -1410,25 +1438,40 @@ impl Gba {
             return;
         }
         let mode = dispcnt & 7;
-        // Per-dot layer index and colour index, then composited in priority
-        // order (BG0 highest ... BG3 lowest, OBJ by their priority field).
-        let mut line = [self.backdrop_color(); SCREEN_W];
-        let mut prio = [4u8; SCREEN_W];
-        match mode {
-            0 | 1 | 2 => self.render_tiled(y, dispcnt, &mut line, &mut prio),
-            3 => self.render_mode3(y, &mut line),
-            4 => self.render_mode4(y, dispcnt, &mut line),
-            5 => self.render_mode5(y, dispcnt, &mut line),
-            _ => {}
+        // Each layer is drawn into its own buffer first, then composited in
+        // priority order with window masking and colour special effects.
+        let mut layers = [[LayerPixel::default(); SCREEN_W]; 5];
+        if mode <= 2 {
+            for bg in 0..4usize {
+                if dispcnt & (1 << (8 + bg)) == 0 {
+                    continue;
+                }
+                if !Self::bg_visible_in_mode(mode, bg) {
+                    continue;
+                }
+                let cnt = self.bus.io[(io::BG0CNT / 2) as usize + bg];
+                if bg >= 2 && mode != 0 {
+                    self.render_affine_bg(bg, y, cnt, &mut layers[bg]);
+                } else {
+                    self.render_text_bg(bg, y, cnt, &mut layers[bg]);
+                }
+            }
+        } else {
+            match mode {
+                3 => self.render_mode3(y, &mut layers[0]),
+                4 => self.render_mode4(y, dispcnt, &mut layers[0]),
+                5 => self.render_mode5(y, dispcnt, &mut layers[0]),
+                _ => {}
+            }
         }
-        if dispcnt & (1 << 12) != 0 && matches!(mode, 0 | 1 | 2) {
-            self.draw_objects(y, &mut line, &mut prio);
+        // The OBJ window (mode 2 sprites) is collected while drawing objects.
+        let mut objwin = [false; SCREEN_W];
+        if dispcnt & (1 << 12) != 0 && mode <= 2 {
+            self.draw_objects(y, &mut layers[4], &mut objwin);
         }
+        let regions = self.window_regions(y, &objwin);
+        let line = self.composite(y, dispcnt, &layers, &regions);
         self.frame[row..row + SCREEN_W].copy_from_slice(&line);
-    }
-
-    fn backdrop_color(&self) -> u32 {
-        self.palette_color(0)
     }
 
     fn bgr555_to_rgb(c: u16) -> u32 {
@@ -1441,38 +1484,10 @@ impl Gba {
         (r << 16) | (g << 8) | b
     }
 
-    fn palette_color(&self, index: usize) -> u32 {
+    fn palette_bgr(&self, index: usize) -> u16 {
         let lo = self.bus.palette[index * 2] as u16;
         let hi = self.bus.palette[index * 2 + 1] as u16;
-        Self::bgr555_to_rgb(lo | (hi << 8))
-    }
-
-    /// BG modes 0, 1 and 2: a grid of 8x8 tiles per layer, with the layer
-    /// priority field deciding which one shows. Text BGs use HOFS/VOFS; the
-    /// affine BGs (BG2/BG3 in modes 1 and 2) step through the map with the
-    /// PA/PB/PC/PD matrix.
-    fn render_tiled(
-        &mut self,
-        y: usize,
-        dispcnt: u16,
-        line: &mut [u32; SCREEN_W],
-        prio: &mut [u8; SCREEN_W],
-    ) {
-        let mode = dispcnt & 7;
-        for bg in 0..4usize {
-            if dispcnt & (1 << (8 + bg)) == 0 {
-                continue;
-            }
-            if !Self::bg_visible_in_mode(mode, bg) {
-                continue;
-            }
-            let cnt = self.bus.io[(io::BG0CNT / 2) as usize + bg * 2];
-            if bg >= 2 && mode != 0 {
-                self.render_affine_bg(bg, y, cnt, line, prio);
-            } else {
-                self.render_text_bg(bg, y, cnt, line, prio);
-            }
-        }
+        (lo | (hi << 8)) & 0x7fff
     }
 
     fn bg_visible_in_mode(mode: u16, bg: usize) -> bool {
@@ -1484,17 +1499,266 @@ impl Gba {
         }
     }
 
-    /// Draw one text BG line, overwriting where its priority is at least as
-    /// good as what is already there.
-    fn render_text_bg(
-        &mut self,
-        bg: usize,
+    /// Per-dot window region: 0 = WIN0, 1 = WIN1, 2 = OBJ window, 3 = outside.
+    /// Priority: WIN0 over WIN1 over OBJ window over outside. An enabled window
+    /// must also be switched on in DISPCNT (bits 13..15).
+    fn window_regions(&self, y: usize, objwin: &[bool; SCREEN_W]) -> [u8; SCREEN_W] {
+        let dispcnt = self.dispcnt();
+        let win0 = dispcnt & (1 << 13) != 0;
+        let win1 = dispcnt & (1 << 14) != 0;
+        let objw = dispcnt & (1 << 15) != 0;
+        let mut regions = [3u8; SCREEN_W];
+        if !(win0 || win1 || objw) {
+            return regions;
+        }
+        let rd = |reg: u32| self.bus.io[(reg / 2) as usize];
+        let h0 = rd(io::WIN0H);
+        let h1 = rd(io::WIN1H);
+        let v0 = rd(io::WIN0V);
+        let v1 = rd(io::WIN1V);
+        // Range checks: X2 > 240 or X1 > X2 means X2 = 240; same for Y = 160.
+        let hx = |v: u16| -> (i32, i32) {
+            let x1 = (v >> 8) as i32;
+            let mut x2 = (v & 0xff) as i32;
+            if x2 > SCREEN_W as i32 || x1 > x2 {
+                x2 = SCREEN_W as i32;
+            }
+            (x1, x2)
+        };
+        let hy = |v: u16| -> (i32, i32) {
+            let y1 = (v >> 8) as i32;
+            let mut y2 = (v & 0xff) as i32;
+            if y2 > SCREEN_H as i32 || y1 > y2 {
+                y2 = SCREEN_H as i32;
+            }
+            (y1, y2)
+        };
+        let (x0a, x0b) = hx(h0);
+        let (x1a, x1b) = hx(h1);
+        let (y0a, y0b) = hy(v0);
+        let (y1a, y1b) = hy(v1);
+        let in_y0 = (y as i32) >= y0a && (y as i32) < y0b;
+        let in_y1 = (y as i32) >= y1a && (y as i32) < y1b;
+        for x in 0..SCREEN_W {
+            let xi = x as i32;
+            if win1 && in_y1 && xi >= x1a && xi < x1b {
+                regions[x] = 1;
+            }
+            if win0 && in_y0 && xi >= x0a && xi < x0b {
+                regions[x] = 0;
+            }
+            if objw && objwin[x] && regions[x] == 3 {
+                regions[x] = 2;
+            }
+        }
+        regions
+    }
+
+    /// Window enable mask (bits 0-3 = BG0..BG3, bit 4 = OBJ, bit 5 = blend)
+    /// for a window region id.
+    fn window_mask(&self, region: u8) -> u8 {
+        let winin = self.bus.io[(io::WININ / 2) as usize] as u32;
+        let winout = self.bus.io[(io::WINOUT / 2) as usize] as u32;
+        let bits = match region {
+            0 => winin & 0x3f,
+            1 => (winin >> 8) & 0x3f,
+            2 => (winout >> 8) & 0x3f,
+            _ => winout & 0x3f,
+        };
+        bits as u8
+    }
+
+    /// Composite the five layer buffers into RGB pixels: pick the top-most
+    /// visible layer per dot (windows mask layers), then apply the BLDCNT
+    /// special effect (alpha blend of the top two targets, or brightness).
+    fn composite(
+        &self,
         y: usize,
-        cnt: u16,
-        line: &mut [u32; SCREEN_W],
-        prio: &mut [u8; SCREEN_W],
-    ) {
-        let priority = (cnt & 3) as u8;
+        dispcnt: u16,
+        layers: &[[LayerPixel; SCREEN_W]; 5],
+        regions: &[u8; SCREEN_W],
+    ) -> [u32; SCREEN_W] {
+        let bldcnt = self.bus.io[(io::BLDCNT / 2) as usize];
+        let bldalpha = self.bus.io[(io::BLDALPHA / 2) as usize];
+        let bldy = self.bus.io[(io::BLDY / 2) as usize] as u32;
+        let eva = ((bldalpha & 0x1f) as u32).min(16);
+        let evb = (((bldalpha >> 8) & 0x1f) as u32).min(16);
+        let evy = bldy.min(16);
+        let effect = (bldcnt >> 6) & 3;
+        let windows_on = dispcnt & (0x7 << 13) != 0;
+        let backdrop = self.palette_bgr(0) as u32;
+
+        // Per-layer priority (0 = highest).
+        let mut prio = [3u8; 5];
+        for bg in 0..4 {
+            prio[bg] = (self.bus.io[(io::BG0CNT / 2) as usize + bg] & 3) as u8;
+        }
+        // OBJ priority is stored per pixel (in LayerPixel.prio).
+
+        let mut out = [0u32; SCREEN_W];
+        for x in 0..SCREEN_W {
+            let mask = if windows_on { self.window_mask(regions[x]) } else { 0x3f };
+            let blend_ok = mask & 0x20 != 0;
+
+            // Gather visible layers at this dot, ordered by (priority, kind):
+            // OBJ sits above BG of the same priority; among BGs the lower
+            // index wins; among OBJs the per-pixel order key decides.
+            let mut first: Option<(u16, u8)> = None; // (sort key, layer index)
+            let mut second: Option<(u16, u8)> = None;
+            let mut consider = |key: u16, idx: u8| {
+                if first.is_none() || key < first.unwrap().0 {
+                    second = first;
+                    first = Some((key, idx));
+                } else if second.is_none() || key < second.unwrap().0 {
+                    second = Some((key, idx));
+                }
+            };
+            for bg in 0..4usize {
+                if mask & (1 << bg) == 0 {
+                    continue;
+                }
+                if !layers[bg][x].set {
+                    continue;
+                }
+                consider(prio[bg] as u16 * 16 + (1 + bg) as u16, bg as u8);
+            }
+            if mask & (1 << 4) != 0 && layers[4][x].set {
+                let p = layers[4][x].prio as u16;
+                consider(p * 16, 4);
+            }
+            let _ = y;
+
+            let (c1, semi1) = match first {
+                None => {
+                    // Backdrop only.
+                    let c1 = backdrop as u16;
+                    let t1 = bldcnt & (1 << 5) != 0;
+                    let mut c = c1;
+                    if blend_ok && t1 {
+                        if effect == 2 {
+                            c = Self::brighten(c1, evy);
+                        } else if effect == 3 {
+                            c = Self::darken(c1, evy);
+                        }
+                    }
+                    out[x] = Self::bgr555_to_rgb(c);
+                    continue;
+                }
+                Some((_, idx)) => {
+                    if idx == 4 {
+                        (layers[4][x].bgr as u32, layers[4][x].semi)
+                    } else {
+                        (layers[idx as usize][x].bgr as u32, false)
+                    }
+                }
+            };
+            // Is the 1st target selected in BLDCNT (or a semi-transparent OBJ)?
+            let t1 = match first.unwrap().1 {
+                4 => (bldcnt & (1 << 4) != 0) || semi1,
+                i => bldcnt & (1 << i) != 0,
+            };
+            let mut color = c1 as u16;
+            // Alpha blending needs a 2nd target that is a lower-priority layer.
+            if semi1 {
+                // A semi-transparent OBJ always blends with the next layer
+                // (backdrop counts when selected as 2nd target).
+                let (c2, t2) = match second {
+                    Some((_, idx)) => {
+                        let c = if idx == 4 {
+                            layers[4][x].bgr as u32
+                        } else {
+                            layers[idx as usize][x].bgr as u32
+                        };
+                        let t = if idx == 4 {
+                            bldcnt & (1 << 12) != 0
+                        } else {
+                            bldcnt & (1 << (8 + idx)) != 0
+                        };
+                        (c, t)
+                    }
+                    None => (backdrop, bldcnt & (1 << 13) != 0),
+                };
+                if t2 {
+                    color = Self::alpha_mix(c1 as u16, eva, c2 as u16, evb);
+                }
+            } else if blend_ok && t1 {
+                match effect {
+                    1 => {
+                        // Alpha blend: needs 2nd target.
+                        let (c2, t2) = match second {
+                            Some((_, idx)) => {
+                                let c = if idx == 4 {
+                                    layers[4][x].bgr as u32
+                                } else {
+                                    layers[idx as usize][x].bgr as u32
+                                };
+                                let t = if idx == 4 {
+                                    bldcnt & (1 << 12) != 0
+                                } else {
+                                    bldcnt & (1 << (8 + idx)) != 0
+                                };
+                                (c, t)
+                            }
+                            None => (backdrop, bldcnt & (1 << 13) != 0),
+                        };
+                        if t2 {
+                            color = Self::alpha_mix(c1 as u16, eva, c2 as u16, evb);
+                        }
+                    }
+                    2 => color = Self::brighten(c1 as u16, evy),
+                    3 => color = Self::darken(c1 as u16, evy),
+                    _ => {}
+                }
+            }
+            out[x] = Self::bgr555_to_rgb(color);
+        }
+        out
+    }
+
+    fn alpha_mix(a: u16, eva: u32, b: u16, evb: u32) -> u16 {
+        let mut out = 0u16;
+        for shift in [0u32, 5, 10] {
+            let ca = ((a >> shift) & 0x1f) as u32;
+            let cb = ((b >> shift) & 0x1f) as u32;
+            let v = (ca * eva + cb * evb) / 16;
+            out |= (v.min(31) as u16) << shift;
+        }
+        out
+    }
+
+    fn brighten(c: u16, evy: u32) -> u16 {
+        let mut out = 0u16;
+        for shift in [0u32, 5, 10] {
+            let v = ((c >> shift) & 0x1f) as u32;
+            let n = v + ((31 - v) * evy) / 16;
+            out |= (n.min(31) as u16) << shift;
+        }
+        out
+    }
+
+    fn darken(c: u16, evy: u32) -> u16 {
+        let mut out = 0u16;
+        for shift in [0u32, 5, 10] {
+            let v = ((c >> shift) & 0x1f) as u32;
+            let n = v - (v * evy) / 16;
+            out |= (n as u16) << shift;
+        }
+        out
+    }
+
+    /// Mosaic cell origin for a BG pixel: the top-left covered pixel.
+    fn mosaic_bg(&self, cnt: u16) -> (usize, usize) {
+        if cnt & (1 << 6) == 0 {
+            return (1, 1);
+        }
+        let m = self.bus.io[(io::MOSAIC / 2) as usize] as usize;
+        let h = (m & 0xf) + 1;
+        let v = ((m >> 4) & 0xf) + 1;
+        (h, v)
+    }
+
+    /// Draw one text BG line into `line` (layer pixels; unset = transparent).
+    fn render_text_bg(&mut self, bg: usize, y: usize, cnt: u16, line: &mut [LayerPixel; SCREEN_W]) {
         let char_base = ((cnt >> 2) & 3) as usize * 0x4000;
         let screen_base = ((cnt >> 8) & 0x1f) as usize * 0x800;
         let size = (cnt >> 14) & 3;
@@ -1507,10 +1771,12 @@ impl Gba {
             2 => (256, 512),
             _ => (512, 512),
         };
-        let sy = (vofs + y) & (map_h - 1);
-        let bg_pal = if colors_256 { 0 } else { (bg & 1) * 0x20 };
+        let (mh, mv) = self.mosaic_bg(cnt);
+        let mrow = y - (y % mv);
         for x in 0..SCREEN_W {
-            let px = (hofs + x) & (map_w - 1);
+            let mx = x - (x % mh);
+            let px = (hofs + mx) & (map_w - 1);
+            let sy = (vofs + mrow) & (map_h - 1);
             let screen_x = px / 256;
             let screen_y = sy / 256;
             let tile_x = (px % 256) / 8;
@@ -1540,28 +1806,19 @@ impl Gba {
                 let a = char_base + tile * 32 + ty * 4 + tx / 2;
                 let byte = self.bus.vram.get(a).copied().unwrap_or(0);
                 let nib = if tx & 1 == 0 { byte & 0xf } else { byte >> 4 };
-                bg_pal + nib as usize
+                // 16-colour tiles pick their palette bank from the map entry
+                // bits 12-15, not from the BG index.
+                ((entry >> 12) & 0xf) as usize * 16 + nib as usize
             };
-            if cidx == 0 || priority > prio[x] {
+            if cidx == 0 {
                 continue;
             }
-            line[x] = self.palette_color(cidx);
-            prio[x] = priority;
+            line[x] = LayerPixel { bgr: self.palette_bgr(cidx), set: true, prio: 0, semi: false, idx: 0 };
         }
     }
 
-    /// Draw one affine BG line (BG2/BG3 in modes 1 and 2). The map wraps
-    /// inside the BG's own size; the reference point is latched at VBlank and
-    /// the PA/PB/PC/PD matrix advances it per pixel / per line.
-    fn render_affine_bg(
-        &mut self,
-        bg: usize,
-        y: usize,
-        cnt: u16,
-        line: &mut [u32; SCREEN_W],
-        prio: &mut [u8; SCREEN_W],
-    ) {
-        let priority = (cnt & 3) as u8;
+    /// Draw one affine BG line (BG2/BG3 in modes 1 and 2).
+    fn render_affine_bg(&mut self, bg: usize, y: usize, cnt: u16, line: &mut [LayerPixel; SCREEN_W]) {
         let char_base = ((cnt >> 2) & 3) as usize * 0x4000;
         let screen_base = ((cnt >> 8) & 0x1f) as usize * 0x800;
         let size = (cnt >> 14) & 3;
@@ -1584,13 +1841,22 @@ impl Gba {
         let pc = self.bus.read16(0x0400_0000 + base + 4) as i16 as i32;
         let pd = self.bus.read16(0x0400_0000 + base + 6) as i16 as i32;
         let idx = bg - 2;
-        let mut fx = self.affine_x[idx] + pb * y as i32;
-        let mut fy = self.affine_y[idx] + pd * y as i32;
+        let (mh, mv) = self.mosaic_bg(cnt);
+        let mrow = y - (y % mv);
+        let mut fx = self.affine_x[idx] + pb * mrow as i32;
+        let mut fy = self.affine_y[idx] + pd * mrow as i32;
         for x in 0..SCREEN_W {
             let mut tx = fx >> 8;
             let mut ty = fy >> 8;
             fx += pa;
             fy += pc;
+            if mh > 1 && (x % mh) != 0 {
+                // Hold the last cell-start sample.
+                if x > 0 && line[x - 1].set {
+                    line[x] = line[x - 1];
+                }
+                continue;
+            }
             if cnt & (1 << 13) != 0 {
                 tx = tx.rem_euclid(map_w);
                 ty = ty.rem_euclid(map_h);
@@ -1617,48 +1883,40 @@ impl Gba {
             if cidx == 0 {
                 continue;
             }
-            if priority > prio[x] {
-                continue;
-            }
-            line[x] = self.palette_color(cidx);
-            prio[x] = priority;
+            line[x] = LayerPixel { bgr: self.palette_bgr(cidx), set: true, prio: 0, semi: false, idx: 0 };
         }
     }
 
-    fn render_mode3(&mut self, y: usize, line: &mut [u32; SCREEN_W]) {
+    fn render_mode3(&mut self, y: usize, line: &mut [LayerPixel; SCREEN_W]) {
         for x in 0..SCREEN_W {
             let a = (y * SCREEN_W + x) * 2;
             let lo = self.bus.vram[a] as u16;
             let hi = self.bus.vram[a + 1] as u16;
-            line[x] = Self::bgr555_to_rgb(lo | (hi << 8));
+            line[x] = LayerPixel { bgr: (lo | (hi << 8)) & 0x7fff, set: true, prio: 0, semi: false, idx: 0 };
         }
     }
 
-    fn render_mode4(&mut self, y: usize, dispcnt: u16, line: &mut [u32; SCREEN_W]) {
+    fn render_mode4(&mut self, y: usize, dispcnt: u16, line: &mut [LayerPixel; SCREEN_W]) {
         let page = if dispcnt & (1 << 4) != 0 { 0xa000 } else { 0 };
         for x in 0..SCREEN_W {
             let idx = self.bus.vram[page + y * SCREEN_W + x] as usize;
-            line[x] = self.palette_color(idx);
+            if idx == 0 {
+                continue;
+            }
+            line[x] = LayerPixel { bgr: self.palette_bgr(idx), set: true, prio: 0, semi: false, idx: 0 };
         }
     }
 
-    fn render_mode5(&mut self, y: usize, dispcnt: u16, line: &mut [u32; SCREEN_W]) {
+    fn render_mode5(&mut self, y: usize, dispcnt: u16, line: &mut [LayerPixel; SCREEN_W]) {
         let page = if dispcnt & (1 << 4) != 0 { 0xa000 } else { 0 };
         if y >= 128 {
-            for c in line.iter_mut() {
-                *c = 0;
-            }
             return;
         }
-        for x in 0..SCREEN_W {
-            if x >= 160 {
-                line[x] = 0;
-                continue;
-            }
+        for x in 0..160 {
             let a = page + (y * 160 + x) * 2;
             let lo = self.bus.vram[a] as u16;
             let hi = self.bus.vram[a + 1] as u16;
-            line[x] = Self::bgr555_to_rgb(lo | (hi << 8));
+            line[x] = LayerPixel { bgr: (lo | (hi << 8)) & 0x7fff, set: true, prio: 0, semi: false, idx: 0 };
         }
     }
 
@@ -1672,23 +1930,28 @@ impl Gba {
         table[s.0][s.1]
     }
 
-    /// Draw sprites over the line. OBJ VRAM is at 0x10000; the DISPCNT bit 6
-    /// selects 1D (linear) tile grabbing instead of 2D (per-row) mapping.
-    fn draw_objects(&mut self, y: usize, line: &mut [u32; SCREEN_W], prio: &mut [u8; SCREEN_W]) {
+    /// Draw sprites into the OBJ layer. OBJ VRAM is at 0x10000; DISPCNT bit 6
+    /// selects 1D (linear) tile grabbing. Mode-1 sprites mark `semi` (alpha
+    /// blending as 1st target); mode-2 sprites fill `objwin` instead of drawing.
+    fn draw_objects(&mut self, y: usize, line: &mut [LayerPixel; SCREEN_W], objwin: &mut [bool; SCREEN_W]) {
         let one_d = self.dispcnt() & (1 << 6) != 0;
+        let mos = self.bus.io[(io::MOSAIC / 2) as usize];
+        let obj_mh = ((mos >> 8) & 0xf) as usize + 1;
+        let obj_mv = ((mos >> 12) & 0xf) as usize + 1;
         for i in 0..128usize {
             let base = i * 8;
             let a0 = self.bus.oam[base] as u16 | ((self.bus.oam[base + 1] as u16) << 8);
             let a1 = self.bus.oam[base + 2] as u16 | ((self.bus.oam[base + 3] as u16) << 8);
             let a2 = self.bus.oam[base + 4] as u16 | ((self.bus.oam[base + 5] as u16) << 8);
-            if a0 & (1 << 9) != 0 {
+            let affine = a0 & (1 << 8) != 0;
+            if !affine && a0 & (1 << 9) != 0 {
                 continue; // disabled
             }
-            if a0 & 3 != 0 {
+            if affine {
                 continue; // affine sprites not drawn yet
             }
             let mode = (a0 >> 10) & 3;
-            if mode == 2 {
+            if mode == 3 {
                 continue;
             }
             let shape = (a0 >> 14) & 3;
@@ -1698,10 +1961,18 @@ impl Gba {
             let ox = (a1 & 0x1ff) as i32;
             let oy = if oy >= 128 { oy - 256 } else { oy };
             let ox = if ox >= 240 { ox - 512 } else { ox };
-            if (y as i32) < oy || (y as i32) >= oy + h as i32 {
+            let sprite_mv = if a0 & (1 << 12) != 0 { obj_mv } else { 1 };
+            let sprite_mh = if a0 & (1 << 12) != 0 { obj_mh } else { 1 };
+            // Mosaic: hold the top-left covered row.
+            let my = if sprite_mv > 1 {
+                oy + (((y as i32 - oy) / sprite_mv as i32) * sprite_mv as i32)
+            } else {
+                y as i32
+            };
+            if my < oy || my >= oy + h as i32 {
                 continue;
             }
-            let row = (y as i32 - oy) as usize;
+            let row = (my - oy) as usize;
             let colors_256 = a0 & (1 << 13) != 0;
             let tile_base = (a2 & 0x3ff) as usize;
             let priority = ((a2 >> 10) & 3) as u8;
@@ -1709,14 +1980,18 @@ impl Gba {
             let hflip = a1 & 0x1000 != 0;
             let vflip = a1 & 0x2000 != 0;
             let vr = if vflip { h - 1 - row } else { row };
-            // Each row is one tile high; a 4bpp tile is 32 bytes, 8bpp 64.
             let tiles_per_row = w / 8;
             for col in 0..w {
                 let x = ox + col as i32;
                 if x < 0 || x >= SCREEN_W as i32 {
                     continue;
                 }
-                let hc = if hflip { w - 1 - col } else { col };
+                let x = x as usize;
+                let mx = if sprite_mh > 1 { ox + (((x as i32 - ox) / sprite_mh as i32) * sprite_mh as i32) } else { x as i32 };
+                let hc = if hflip { w - 1 - (mx - ox) as usize } else { (mx - ox) as usize };
+                if hc >= w {
+                    continue;
+                }
                 let tile_col = hc / 8;
                 let px = hc % 8;
                 let tile_row = vr / 8;
@@ -1738,19 +2013,28 @@ impl Gba {
                 if cidx == 0 {
                     continue;
                 }
-                let x = x as usize;
-                // An OBJ wins when its priority is at least as good as the
-                // BG layer already there (same priority: OBJ on top).
-                if priority > prio[x] {
+                if mode == 2 {
+                    // OBJ window: mark the dot, do not draw the sprite.
+                    objwin[x] = true;
+                    continue;
+                }
+                let order = (priority as u16) * 256 + i as u16;
+                // Lower order key wins: lower OAM index above higher at the
+                // same priority.
+                if line[x].set && line[x].prio as u16 * 256 + line[x].idx as u16 <= order {
                     continue;
                 }
                 let c = if colors_256 { cidx } else { pal_base + cidx };
-                line[x] = self.palette_color(c);
-                prio[x] = priority;
+                line[x] = LayerPixel {
+                    bgr: self.palette_bgr(c),
+                    set: true,
+                    prio: priority,
+                    semi: mode == 1,
+                    idx: i as u8,
+                };
             }
         }
     }
-
     // ---- save states -----------------------------------------------------
 
     pub fn save(&self) -> Vec<u8> {
@@ -2214,5 +2498,114 @@ mod tests {
         gba.handle_swi(0x14);
         let got: Vec<u8> = (0..6).map(|i| gba.bus.ewram[0x100 + i]).collect();
         assert_eq!(got, b"ABCCCC");
+    }
+
+    /// Write a BGR555 palette entry.
+    fn set_pal(gba: &mut Gba, idx: usize, bgr555: u16) {
+        gba.bus.palette[idx * 2] = bgr555 as u8;
+        gba.bus.palette[idx * 2 + 1] = (bgr555 >> 8) as u8;
+    }
+
+    #[test]
+    fn text_bg_16colour_tiles_use_the_map_palette_bank() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        set_pal(&mut gba, 0x31, 0x001f); // palette bank 3, entry 1: red
+        bg0_solid_16(&mut gba, 3, 16);
+        gba.bus.io[(io::DISPCNT / 2) as usize] = 0x0100; // BG0 on, mode 0
+        gba.run_frame();
+        assert_eq!(gba.frame[0], 0x00ff_0000, "map entry palette bank applies");
+    }
+
+    /// Fill the BG0 map (screen block `screen_base_blocks`) with tile 1 at the
+    /// given palette bank, tile 1 being solid pixel index 1.
+    fn bg0_solid_16(gba: &mut Gba, pal_bank: usize, screen_base_blocks: usize) {
+        let sb = screen_base_blocks * 0x800;
+        for t in 0..(32 * 32) {
+            let e = ((pal_bank as u16) << 12) | 1;
+            gba.bus.vram[sb + t * 2] = e as u8;
+            gba.bus.vram[sb + t * 2 + 1] = (e >> 8) as u8;
+        }
+        // 4bpp tile 1 at char base 0: bytes 32..64; pixel index 1 everywhere
+        gba.bus.vram[32..64].fill(0x11);
+        gba.bus.io[(io::BG0CNT / 2) as usize] = (screen_base_blocks as u16) << 8;
+    }
+
+    #[test]
+    fn window_masks_layers_outside_its_rect() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        set_pal(&mut gba, 1, 0x001f); // red
+        set_pal(&mut gba, 0, 0x03e0); // green backdrop (BG palette 0)
+        bg0_solid_16(&mut gba, 0, 16);
+        gba.bus.io[(io::BG0CNT / 2) as usize] = 16 << 8;
+        // WIN0H: bits 0-7 = X2 (right), bits 8-15 = X1 (left); same for
+        // WIN0V's Y2/Y1.  x 0..16, y 0..160.
+        gba.bus.write16(0x0400_0040, 16);
+        gba.bus.write16(0x0400_0044, 160);
+        gba.bus.write16(0x0400_0048, 0x0001); // WININ: BG0 enabled
+        gba.bus.write16(0x0400_004a, 0x0000); // WINOUT: nothing
+        gba.bus.io[(io::DISPCNT / 2) as usize] = 0x2100; // BG0 + WIN0
+        gba.run_frame();
+        assert_eq!(gba.frame[0], 0x00ff_0000, "inside window shows BG0");
+        assert_eq!(gba.frame[16], 0x0000_ff00, "outside shows backdrop");
+    }
+
+    #[test]
+    fn alpha_blend_mixes_the_top_two_targets() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        set_pal(&mut gba, 0, 0x0000); // black backdrop
+        set_pal(&mut gba, 1, 0x001f); // BG0 red
+        set_pal(&mut gba, 2, 0x7c00); // BG1 blue
+        bg0_solid_16(&mut gba, 0, 16);
+        // BG1: tile 2 (index 2 everywhere = blue), screen block 17
+        gba.bus.vram[64..96].fill(0x22);
+        let sb1 = 17 * 0x800;
+        for t in 0..(32 * 32) {
+            let e: u16 = 2; // tile 2, palette bank 0
+            gba.bus.vram[sb1 + t * 2] = e as u8;
+            gba.bus.vram[sb1 + t * 2 + 1] = 0;
+        }
+        gba.bus.io[(io::BG0CNT / 2) as usize] = 16 << 8;
+        gba.bus.io[(io::BG0CNT / 2 + 1) as usize] = 17 << 8;
+        // BLDCNT: mode 1 (alpha), BG0 = 1st target (bit 0), BG1 = 2nd
+        // target (bit 9)
+        gba.bus.write16(0x0400_0050, 0x0241);
+        gba.bus.write16(0x0400_0052, (8 << 8) | 8); // EVA=8, EVB=8
+        gba.bus.io[(io::DISPCNT / 2) as usize] = 0x0300; // BG0+BG1
+        gba.run_frame();
+        // 8/16 red + 8/16 blue = purple: r=15,g=0,b=31 -> 0xf800ff expansion
+        let px = gba.frame[0];
+        let r = (px >> 16) & 0xff;
+        let b = px & 0xff;
+        assert!(r > 120 && r < 140, "red ~127, got {r}");
+        assert!(b > 120 && b < 140, "blue ~127, got {b}");
+    }
+
+    #[test]
+    fn mosaic_holds_the_cell_origin_pixel() {
+        let mut gba = Gba::new(rom_with(&[0xEAFFFFFE]));
+        set_pal(&mut gba, 0, 0);
+        set_pal(&mut gba, 1, 0x001f); // red
+        set_pal(&mut gba, 2, 0x7c00); // blue
+        // BG0 map 32x32, tile 1 everywhere; tile 1 alternates column colours:
+        // pixel cols 0..3 = index 1 (red), 4..7 = index 2 (blue).
+        let sb = 16 * 0x800;
+        for t in 0..(32 * 32) {
+            gba.bus.vram[sb + t * 2] = 1;
+        }
+        for row in 0..8usize {
+            for col in 0..8usize {
+                let idx = if col < 4 { 1u8 } else { 2u8 };
+                gba.bus.vram[32 + row * 4 + col / 2] = (idx << 4) | idx;
+            }
+        }
+        gba.bus.io[(io::BG0CNT / 2) as usize] = (16 << 8) | (1 << 6); // mosaic on
+        gba.bus.io[(io::MOSAIC / 2) as usize] = 0x0003; // BG H size 4 (3+1), V 1
+        gba.bus.io[(io::DISPCNT / 2) as usize] = 0x0100;
+        gba.run_frame();
+        // Columns 0..4 all take column 0's colour (red); 4..8 take col 0 too
+        // since mosaic cell starts at 4 -> blue.
+        assert_eq!(gba.frame[0], 0x00ff_0000);
+        assert_eq!(gba.frame[3], 0x00ff_0000);
+        assert_eq!(gba.frame[4], 0x0000_00ff);
     }
 }
