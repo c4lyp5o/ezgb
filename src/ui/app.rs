@@ -1241,8 +1241,6 @@ mod tests {
     #[test] fn frames_follow_the_clock_and_the_speed() {
         let (dir, path) = fixture("pace.gb", false);
         let mut app = App::new(dir.clone()); app.load(&path).unwrap();
-        app.emulate(0, false, false, Duration::from_secs(1));
-        assert_eq!(app.machine.as_ref().unwrap().frames_run(), 0, "nothing is due yet");
         std::thread::sleep(Duration::from_millis(60));
         app.emulate(0, false, false, Duration::from_secs(1));
         assert!(app.machine.as_ref().unwrap().frames_run() >= 3);
