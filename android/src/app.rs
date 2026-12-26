@@ -119,6 +119,8 @@ pub struct App {
     cheat_menu: Menu,
     library: Menu,
     library_roms: Vec<PathBuf>,
+    /// Canvas rows under the status bar or the camera.
+    top: usize,
     layout: Layout,
     fb: Framebuffer,
     scaler: Scaler,
@@ -192,7 +194,8 @@ impl App {
             cheat_menu: Menu::new("Cheats", Vec::new()),
             library: Menu::new("Games", Vec::new()),
             library_roms: Vec::new(),
-            layout: Layout::new(canvas, (SCREEN_W, SCREEN_H)),
+            top: 0,
+            layout: Layout::new(canvas, (SCREEN_W, SCREEN_H), 0),
             fb: Framebuffer::new(cw, ch),
             picture: None,
             backdrop: None,
@@ -223,12 +226,21 @@ impl App {
     /// The window's size in canvas pixels changed (rotation, split screen).
     pub fn resize(&mut self, canvas: (usize, usize)) {
         let size = self.machine.as_ref().map_or((SCREEN_W, SCREEN_H), Console::size);
-        if canvas != self.layout.canvas || size != self.layout.size {
+        let layout = Layout::new(canvas, size, self.top);
+        if layout != self.layout {
             let (cw, ch) = canvas;
-            self.layout = Layout::new(canvas, size);
+            self.layout = layout;
             self.fb = Framebuffer::new(cw, ch);
             self.picture = None;
             self.backdrop = None;
+        }
+    }
+
+    /// The status bar or the camera covers this many canvas rows at the top.
+    pub fn set_top(&mut self, top: usize) {
+        if top != self.top {
+            self.top = top;
+            self.resize(self.layout.canvas);
         }
     }
 
@@ -926,17 +938,18 @@ impl App {
 
     fn draw_library(&mut self) {
         let (cw, ch) = self.layout.canvas;
+        let top = 24 + self.layout.above as i32;
         draw::fill(&mut self.fb, 0, 0, cw, ch, color::BG);
         let title = "ezgb";
         let big = if ch >= 500 { 6 } else { 4 };
         let tw = draw::text_width(title, big) as i32;
-        draw::text(&mut self.fb, (cw as i32 - tw) / 2, 24, title, color::ACCENT, big);
+        draw::text(&mut self.fb, (cw as i32 - tw) / 2, top, title, color::ACCENT, big);
         self.library.min_width = (cw * 3 / 4).min(draw::text_width("x", 2) * 40);
         let rows = (ch.saturating_sub(140) / draw::line_height(2)).clamp(3, 14);
         self.library.draw(&mut self.fb, rows, 2, false);
         let sub = "Game Boy and Game Boy Advance";
         let sw = draw::text_width(sub, 2) as i32;
-        let below = 24 + draw::line_height(big) as i32;
+        let below = top + draw::line_height(big) as i32;
         draw::text(&mut self.fb, (cw as i32 - sw) / 2, below, sub, color::DIM, 2);
         if self.library_roms.is_empty() {
             // First run: what to do, under the title.
@@ -981,8 +994,9 @@ impl App {
         let tw = draw::text_width(&msg, scale);
         let h = draw::line_height(scale) + 12;
         let x = ((cw - (tw + 24).min(cw)) / 2) as i32;
-        draw::panel(&mut self.fb, x, 12, tw + 24, h, true);
-        draw::text(&mut self.fb, x + 12, 18, &msg, color::TEXT, scale);
+        let y = 12 + self.layout.above as i32;
+        draw::panel(&mut self.fb, x, y, tw + 24, h, true);
+        draw::text(&mut self.fb, x + 12, y + 6, &msg, color::TEXT, scale);
     }
 }
 
@@ -1036,6 +1050,22 @@ mod tests {
     fn saved(app: &App, rom: &Path) -> (u8, u8) {
         let file = std::fs::read(app.store.battery(rom)).unwrap();
         (app.machine.as_ref().unwrap().save_ram()[0], file[0])
+    }
+
+    #[test]
+    fn the_status_bar_moves_the_picture_down_at_once() {
+        let (dir, _, mut app) = battery_game("top");
+        app.resize((540, 1200));
+        app.set_top(50);
+        assert!(app.layout.game.1 > 50);
+        let y = app.layout.game.1 as usize;
+        app.toast = None;
+        app.show_touch = false;
+        app.machine.as_mut().unwrap().run_frame();
+        app.draw();
+        assert!(app.fb.as_u32_slice()[..y * 540].iter().all(|&p| p == 0), "nothing under the bar");
+        assert_ne!(app.fb.pixel(270, y), 0, "the picture starts right below");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

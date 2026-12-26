@@ -40,6 +40,8 @@
 - **Sound.** Every channel follows the chip: all of blargg's `dmg_sound` and
   `cgb_sound` tests pass. Pitch no longer drifts, high notes no longer
   whistle, and loud Game Boy Advance music is no rougher than on the console.
+  Music starts at the right pitch, also on phones that take a lot of sound at
+  once.
 - **Pictures.** Sprite order, the window's own line counter, Game Boy Color
   map priorities and palettes, and the LY=LYC interrupt.
 - **Game Boy Color** speed switch, memory banks, and HBlank and general DMA.

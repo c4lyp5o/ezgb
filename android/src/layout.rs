@@ -7,6 +7,8 @@ use ezgb::gba::{SCREEN_H, SCREEN_W, key};
 /// The canvas is the screen divided by a whole number, so text and
 /// controls keep a sensible size and the system scales it up evenly.
 const CANVAS_SHORT_SIDE: usize = 540;
+/// Rows between the status bar and the picture.
+const GAP: usize = 8;
 
 /// The canvas size for a `screen_w` x `screen_h` window.
 pub fn canvas_size(screen_w: usize, screen_h: usize) -> (usize, usize) {
@@ -55,6 +57,8 @@ pub struct Layout {
     pub canvas: (usize, usize),
     /// The size of the console's own picture.
     pub size: (usize, usize),
+    /// Rows at the top to keep clear, in portrait.
+    pub above: usize,
     /// The console has L and R (the Game Boy Advance).
     pub shoulders: bool,
     /// The game picture: top-left corner and whole-number scale.
@@ -75,28 +79,30 @@ pub struct Layout {
 
 impl Layout {
     /// For a picture of `size`; the wider one, the Game Boy Advance's, comes
-    /// with L and R.
-    pub fn new((cw, ch): (usize, usize), size: (usize, usize)) -> Self {
+    /// with L and R. In portrait the picture starts below the `top` rows, where
+    /// the status bar and the camera are.
+    pub fn new((cw, ch): (usize, usize), size: (usize, usize), top: usize) -> Self {
         let landscape = cw > ch;
         let (w, h) = size;
+        let above = if landscape || top == 0 { 0 } else { (top + GAP).min(ch / 8) };
         // The picture: as large as fits (whole steps), above the controls
         // in portrait, centred between them in landscape. Wide pictures leave
         // room for thumbs on both sides.
         let scale = if landscape {
             (ch / h).min(cw.saturating_sub(ch * 2 / 5) / w)
         } else {
-            (cw / w).min(ch / 2 / h)
+            (cw / w).min((ch / 2).min(ch - above) / h)
         }
         .clamp(1, 8);
         let (gw, gh) = (w * scale, h * scale);
         let gx = (cw.saturating_sub(gw) / 2) as i32;
-        let gy = if landscape { (ch.saturating_sub(gh) / 2) as i32 } else { 0 };
+        let gy = if landscape { ch.saturating_sub(gh) / 2 } else { above } as i32;
 
         // The area the controls sit in.
         let (zx, zy, zw, zh) = if landscape {
             (0.0, 0.0, cw as f32, ch as f32)
         } else {
-            (0.0, gh as f32, cw as f32, (ch - gh) as f32)
+            (0.0, (above + gh) as f32, cw as f32, (ch - above - gh) as f32)
         };
         let unit = if landscape { zh.min(zw * 0.5) } else { zw.min(zh * 1.6) };
         let mut dpad_r = (unit * 0.2).clamp(40.0, 120.0);
@@ -136,18 +142,18 @@ impl Layout {
         };
         // Menu top right, speed top left: of the screen in landscape, of the
         // control area in portrait.
-        let (left, right, top) = if landscape {
+        let (left, right, row) = if landscape {
             (margin as i32 / 2, cw as i32 - margin as i32 / 2, margin as i32 / 2)
         } else {
             (zx as i32 + margin as i32 / 2, (zx + zw) as i32 - margin as i32 / 2, zy as i32 + margin as i32 / 2)
         };
-        let menu = Pill { x: right - pill_w as i32, y: top, w: pill_w, h: pill_h };
-        let fast = Pill { x: left, y: top, w: pill_w, h: pill_h };
+        let menu = Pill { x: right - pill_w as i32, y: row, w: pill_w, h: pill_h };
+        let fast = Pill { x: left, y: row, w: pill_w, h: pill_h };
         // L and R under them, at the outer edges like the real ones.
-        let below = top + (pill_h as f32 * 1.35) as i32;
+        let below = row + (pill_h as f32 * 1.35) as i32;
         let l = Pill { y: below, ..fast };
         let r = Pill { y: below, ..menu };
-        Layout { canvas: (cw, ch), size, shoulders: w == SCREEN_W, game: (gx, gy), scale, dpad, a, b, l, r, select, start, menu, fast }
+        Layout { canvas: (cw, ch), size, above, shoulders: w == SCREEN_W, game: (gx, gy), scale, dpad, a, b, l, r, select, start, menu, fast }
     }
 
     /// The buttons a finger at (x, y) presses.
@@ -216,8 +222,9 @@ mod tests {
 
     /// The layouts of both consoles on these screens.
     fn layouts(screens: impl IntoIterator<Item = (usize, usize)>) -> impl Iterator<Item = (String, Layout)> {
-        let both = |(w, h)| [GB, GBA].map(|size| (format!("{w}x{h}, {size:?}"), Layout::new(canvas_size(w, h), size)));
-        screens.into_iter().flat_map(both)
+        let one = |(w, h), size, top| (format!("{w}x{h}, {size:?}, {top}"), Layout::new(canvas_size(w, h), size, top));
+        let all = move |screen| [(GB, 0), (GBA, 0), (GB, 60), (GBA, 60)].map(|(size, top)| one(screen, size, top));
+        screens.into_iter().flat_map(all)
     }
 
     #[test]
@@ -263,6 +270,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn in_portrait_the_picture_stays_below_the_status_bar() {
+        for size in [GB, GBA] {
+            let (without, with) = (Layout::new((540, 1200), size, 0), Layout::new((540, 1200), size, 60));
+            assert_eq!((without.game.1, with.game.1), (0, 60 + GAP as i32));
+            assert_eq!(with.scale, without.scale, "as large as before");
+            // On its side there is no bar over the picture.
+            assert_eq!(Layout::new((1200, 540), size, 60), Layout::new((1200, 540), size, 0));
+        }
+        // Nonsense from the system does not push it off the screen.
+        assert!(Layout::new((540, 1200), GBA, 5000).game.1 <= 150);
     }
 
     #[test]

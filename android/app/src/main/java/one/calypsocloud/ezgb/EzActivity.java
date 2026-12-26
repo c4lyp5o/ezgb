@@ -48,9 +48,16 @@ public class EzActivity extends NativeActivity {
     /** Back presses not yet seen by native code. */
     private final AtomicInteger backs = new AtomicInteger();
 
+    /** Pixels at the top that the status bar (also while hidden) or the camera takes. */
+    private volatile int topInset;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        getWindow().getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
+            topInset = topOf(insets);
+            return view.onApplyWindowInsets(insets);
+        });
         if (Build.VERSION.SDK_INT >= 28) {
             // Use the whole screen, notch or not.
             WindowManager.LayoutParams lp = getWindow().getAttributes();
@@ -93,6 +100,24 @@ public class EzActivity extends NativeActivity {
             lp.preferredDisplayModeId = best.getModeId();
             getWindow().setAttributes(lp);
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int topOf(WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout()).top;
+        }
+        int bar = insets.getStableInsetTop();
+        if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+            return Math.max(bar, insets.getDisplayCutout().getSafeInsetTop());
+        }
+        return bar;
+    }
+
+    /** Called from native code: how far down the picture must start in portrait. */
+    public int topInset() {
+        return topInset;
     }
 
     /** Called from native code: whether Back was pressed since the last call. */

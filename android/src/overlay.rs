@@ -157,7 +157,7 @@ mod tests {
     fn controls_and_picture_draw_on_every_layout() {
         let screens = [(1200, 540), (540, 1200), (1280, 800)];
         for ((w, h), size) in screens.iter().flat_map(|&s| [(s, (160, 144)), (s, (240, 160))]) {
-            let l = Layout::new((w, h), size);
+            let l = Layout::new((w, h), size, 30);
             let mut fb = Framebuffer::new(w, h);
             let (pw, ph) = (size.0 * l.scale, size.1 * l.scale);
             picture(&mut fb, &l, &vec![0x12_34_56; pw * ph], pw, ph);

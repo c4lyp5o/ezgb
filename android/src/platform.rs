@@ -2,7 +2,7 @@
 //! and the calls into `EzActivity` (Java) for the file picker and the dialog
 //! that asks for a cheat code.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction, Source};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
@@ -25,8 +25,8 @@ fn android_main(android: AndroidApp) {
     let mut screen = (0usize, 0usize);
     let mut resumed = false;
     let mut sound: Option<Sound> = None;
-    // Sound that failed to open is tried again only after the next Resume.
-    let mut sound_failed = false;
+    // Sound that failed is tried again after a second, or the next Resume.
+    let mut sound_failed: Option<Instant> = None;
     let mut quit = false;
     // Android 13 and newer also hand Back to EzActivity's callback, which
     // `java::take_back` reads; the key event would make it count twice.
@@ -51,7 +51,7 @@ fn android_main(android: AndroidApp) {
                 MainEvent::TerminateWindow { .. } => window = None,
                 MainEvent::Resume { .. } => {
                     resumed = true;
-                    sound_failed = false;
+                    sound_failed = None;
                     if let Some(a) = &mut app {
                         a.resume();
                     }
@@ -87,6 +87,7 @@ fn android_main(android: AndroidApp) {
             let _ = win.set_buffers_geometry(canvas.0 as i32, canvas.1 as i32, Some(HardwareBufferFormat::R8G8B8A8_UNORM));
             app.resize(canvas);
         }
+        app.set_top(java::top(&android) * canvas.1 / screen.1);
         let to_canvas = (canvas.0 as f32 / screen.0 as f32, canvas.1 as f32 / screen.1 as f32);
 
         if let Ok(mut events) = android.input_events_iter() {
@@ -117,13 +118,18 @@ fn android_main(android: AndroidApp) {
             continue;
         }
 
-        // Sound follows the setting.
-        if app.sound_on() && sound.is_none() && !sound_failed {
+        // Sound follows the setting. A stream dies when headphones come or go.
+        if let Some(why) = sound.as_ref().and_then(Sound::trouble) {
+            log::warn!("{why}");
+            sound = None;
+            sound_failed = Some(Instant::now());
+        }
+        if app.sound_on() && sound.is_none() && sound_failed.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
             match Sound::open() {
                 Ok(s) => sound = Some(s),
                 Err(e) => {
                     log::warn!("no sound: {e}");
-                    sound_failed = true;
+                    sound_failed = Some(Instant::now());
                 }
             }
         } else if !app.sound_on() {
@@ -314,6 +320,12 @@ mod java {
     /// Whether Back was pressed (Android 13+ sends it here, not as a key).
     pub fn take_back(android: &AndroidApp) -> bool {
         with_activity(android, |env, a| env.call_method(a, "takeBack", "()Z", &[])?.z()).unwrap_or(false)
+    }
+
+    /// Screen pixels at the top that the status bar or the camera takes.
+    pub fn top(android: &AndroidApp) -> usize {
+        let top = with_activity(android, |env, a| env.call_method(a, "topInset", "()I", &[])?.i());
+        top.unwrap_or(0).max(0) as usize
     }
 
     pub fn finish(android: &AndroidApp) {

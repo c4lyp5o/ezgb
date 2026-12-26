@@ -9,14 +9,27 @@
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Instant;
 
 /// Samples per second, of the emulated consoles and of what is played on Linux.
 pub const RATE: f64 = 44_100.0;
-/// Frames (a left and a right sample) to have in hand: 70 ms. The emulator
+/// Frames (a left and a right sample) to have in hand: 60 ms. The emulator
 /// brings 16 ms at a time.
-const TARGET: f64 = 0.070 * RATE;
-/// More than this and the oldest go: something held the player up.
-const MOST: usize = 4 * TARGET as usize;
+const TARGET: f64 = 0.060 * RATE;
+/// Some sound cards take a lot at a time. This much is to be left after that.
+const SPARE: f64 = 0.040 * RATE;
+/// Each time the sound ran out in the middle of a game, have this much more in
+/// hand, up to a limit.
+const MORE: f64 = 0.020 * RATE;
+const LIMIT: f64 = 0.250 * RATE;
+/// Samples that come again within this time (seconds) were late. After more,
+/// the game had stopped.
+const LATE: f64 = 0.2;
+/// With this many times the target waiting, the oldest go: something held the
+/// player up.
+const MOST: f64 = 4.0;
+/// A game this near to full speed when it starts is taken to be at it.
+const NEARLY: f64 = 0.25;
 /// How hard to steer the playing speed by how full the queue is, at once and
 /// in time (per second), and how slowly to look (seconds): one delivery more
 /// or less must not be heard as a wobble.
@@ -44,11 +57,15 @@ pub struct Stream {
     at: f64,
     /// Playing speed, 1 is real time.
     speed: f64,
-    /// How full the queue is against [`TARGET`], smoothed: 0 is right.
+    /// Frames to have in hand, from [`TARGET`] up.
+    target: f64,
+    /// How full the queue is against that, smoothed: 0 is right.
     excess: f64,
     playing: bool,
-    /// Seconds since the first sample came, while not playing yet.
-    filling: f64,
+    /// When the first samples came, and how many, while not playing yet.
+    first: Option<(f64, usize)>,
+    /// When the queue ran out.
+    dry: Option<f64>,
     /// Rises from 0 at each start, so that it does not click.
     gain: f32,
     /// What was played last. It fades out when the samples stop.
@@ -62,9 +79,11 @@ impl Default for Stream {
             near: [[0.0; 2]; TAPS],
             at: 0.0,
             speed: 1.0,
+            target: TARGET,
             excess: 0.0,
             playing: false,
-            filling: 0.0,
+            first: None,
+            dry: None,
             gain: 0.0,
             last: [0.0; 2],
         }
@@ -72,17 +91,18 @@ impl Default for Stream {
 }
 
 impl Stream {
-    /// Stereo frames (left and right in turn).
-    pub fn feed(&mut self, samples: &[i16]) {
+    /// Stereo frames (left and right in turn), at `now` seconds.
+    pub fn feed(&mut self, samples: &[i16], now: f64) {
         self.queue.extend(samples.as_chunks::<2>().0);
-        self.trim();
-    }
-
-    /// More than [`MOST`] and the oldest go: something held the player up.
-    fn trim(&mut self) {
-        if self.queue.len() > MOST {
-            let old = self.queue.len() - TARGET as usize;
+        if self.queue.len() as f64 > MOST * self.target {
+            let old = self.queue.len() - self.target as usize;
             self.queue.drain(..old);
+        }
+        if !self.playing && self.first.is_none() && !self.queue.is_empty() {
+            self.first = Some((now, self.queue.len()));
+            if self.dry.take().is_some_and(|at| now - at < LATE) {
+                self.target = (self.target + MORE).min(LIMIT);
+            }
         }
     }
 
@@ -90,27 +110,39 @@ impl Stream {
     pub fn stop(&mut self) {
         self.queue.clear();
         self.playing = false;
-        self.filling = 0.0;
+        self.first = None;
+        self.dry = None;
     }
 
-    /// The next frames for a sound card that plays `rate` a second.
-    pub fn play(&mut self, out: &mut [[f32; 2]], rate: f64) {
+    /// How fast the samples came until `now`. By the clock, not by what the
+    /// card took: a new stream asks for a lot at once, to fill its own buffer.
+    fn speed_so_far(&self, now: f64) -> f64 {
+        let Some((since, had)) = self.first else { return 1.0 };
+        let came = self.queue.len().saturating_sub(had) as f64 / RATE;
+        let speed = came / (now - since).max(1e-3);
+        if came == 0.0 || (speed - 1.0).abs() < NEARLY { 1.0 } else { speed.clamp(0.05, FASTEST) }
+    }
+
+    /// The next frames for a sound card that plays `rate` a second, at `now`
+    /// seconds.
+    pub fn play(&mut self, out: &mut [[f32; 2]], rate: f64, now: f64) {
         let time = out.len() as f64 / rate;
+        self.target = self.target.max(time * RATE + SPARE).min(LIMIT);
         if !self.playing {
-            if !self.queue.is_empty() {
-                self.filling += time;
-            }
-            if (self.queue.len() as f64) < TARGET {
+            if (self.queue.len() as f64) < self.target {
                 out.iter_mut().for_each(|o| *o = self.fade());
                 return;
             }
-            // How long that took is how fast they come.
-            self.speed = (self.queue.len() as f64 / RATE / self.filling).clamp(0.05, FASTEST);
+            self.speed = self.speed_so_far(now);
+            // More than wanted would make it hurry.
+            let spare = self.queue.len() - self.target as usize;
+            self.queue.drain(..spare);
             self.playing = true;
-            (self.filling, self.excess, self.at, self.gain) = (0.0, 0.0, 0.0, 0.0);
+            self.first = None;
+            (self.excess, self.at, self.gain) = (0.0, 0.0, 0.0);
             self.near = [[0.0; 2]; TAPS];
         }
-        let excess = (self.queue.len() as f64 / TARGET - 1.0).clamp(-1.0, 1.0);
+        let excess = (self.queue.len() as f64 / self.target - 1.0).clamp(-1.0, 1.0);
         self.excess += (excess - self.excess) * (time / SMOOTH).min(1.0);
         let force = (self.excess / FAR).powi(2).clamp(GENTLEST, 1.0);
         self.speed = (self.speed + LEARN * force * self.excess * time).clamp(0.05, FASTEST);
@@ -124,7 +156,10 @@ impl Stream {
                         self.near.rotate_left(1);
                         self.near[TAPS - 1] = frame.map(|s| f32::from(s) / 32768.0);
                     }
-                    None => self.stop(),
+                    None => {
+                        self.stop();
+                        self.dry = Some(now);
+                    }
                 }
             }
             if !self.playing {
@@ -191,6 +226,12 @@ pub struct Sound {
     _device: device::Device,
 }
 
+/// Seconds on one clock for all who feed and play.
+fn now() -> f64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_secs_f64()
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -209,7 +250,7 @@ impl Sound {
     }
 
     pub fn feed(&self, samples: &[i16]) {
-        lock(&self.stream).feed(samples);
+        lock(&self.stream).feed(samples, now());
     }
 
     pub fn stop(&self) {
@@ -360,7 +401,7 @@ mod device {
                 // The player or the computer was held up: start afresh.
                 (start, sent) = (Instant::now(), 0.0);
             }
-            lock(stream).play(&mut frames, RATE);
+            lock(stream).play(&mut frames, RATE, now());
             bytes.clear();
             for v in frames.as_flattened() {
                 bytes.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
@@ -413,7 +454,7 @@ mod device {
         let mut frames = Vec::new();
         let fill = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
             frames.resize(out.len() / channels, [0.0; 2]);
-            lock(&stream).play(&mut frames, rate);
+            lock(&stream).play(&mut frames, rate, now());
             for (out, [l, r]) in out.chunks_mut(channels).zip(&frames) {
                 match out {
                     [one] => *one = T::from_sample((l + r) / 2.0),
@@ -426,7 +467,12 @@ mod device {
                 }
             }
         };
-        let failed = move |e: cpal::Error| *lock(&trouble) = Some(format!("Sound: {e}"));
+        let failed = move |e: cpal::Error| {
+            // A gap, or a slower way to the speaker, is no reason to stop.
+            if !matches!(e.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied) {
+                *lock(&trouble) = Some(format!("Sound: {e}"));
+            }
+        };
         let out = device
             .build_output_stream(config, fill, failed, None)
             .map_err(|e| e.to_string())?;
@@ -457,10 +503,10 @@ mod tests {
                     new.extend([(v * 16000.0) as i16; 2]);
                     made += 1;
                 }
-                s.feed(&new);
+                s.feed(&new, fed_at);
                 fed_at += 0.016;
             }
-            s.play(&mut block, rate);
+            s.play(&mut block, rate, now);
             out.extend(block.iter().map(|f| f[0]));
         }
         (s, out)
@@ -540,12 +586,12 @@ mod tests {
                 let upto = (time * RATE * fps / 59.7275) as i32;
                 let tone = |n| (f64::from(n) / RATE * 1000.0 * std::f64::consts::TAU).sin();
                 let new: Vec<i16> = (made..upto).flat_map(|n| [(tone(n) * 16000.0) as i16; 2]).collect();
-                s.feed(&new);
+                s.feed(&new, next);
                 made = upto;
                 dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 next = time + 0.004 * f64::from(dice >> 16) / 65536.0;
             }
-            s.play(&mut block, 48_000.0);
+            s.play(&mut block, 48_000.0, f64::from(k) * 0.02);
             out.extend(block.iter().map(|f| f[0]));
         }
         let tail = &out[out.len() - 6 * 48_000..];
@@ -558,6 +604,64 @@ mod tests {
         assert!(hi / lo < 1.006, "{fps}: {lo}..{hi}");
         assert!(longest_quiet(tail) < 20, "a gap at {fps}");
         assert!((s.queue.len() as f64 / TARGET - 1.0).abs() < 0.6, "{fps}: {} waiting", s.queue.len());
+    }
+
+    /// A game at full speed on a phone whose stream opens with it. The phone
+    /// fills its own buffer of `burst` ms first, then takes `block` ms at a
+    /// time. Returns what it plays.
+    fn on_a_phone(burst: usize, block: usize) -> (Stream, Vec<f32>) {
+        let mut s = Stream::default();
+        let (mut made, mut fed, mut asked, mut out) = (0, 0.0, 0, Vec::new());
+        for ms in 0..6000 {
+            while fed <= ms as f64 {
+                let tone = |n| (f64::from(n) / RATE * 1000.0 * std::f64::consts::TAU).sin();
+                let new: Vec<i16> = (made..made + 738).flat_map(|n| [(tone(n) * 16000.0) as i16; 2]).collect();
+                s.feed(&new, fed / 1000.0);
+                made += 738;
+                fed += 738.0 / RATE * 1000.0;
+            }
+            while asked < ms + burst {
+                let mut part = vec![[0.0; 2]; 48 * block];
+                s.play(&mut part, 48_000.0, ms as f64 / 1000.0);
+                out.extend(part.iter().map(|f| f[0]));
+                asked += block;
+            }
+        }
+        (s, out)
+    }
+
+    #[test]
+    fn a_new_stream_that_fills_its_buffer_does_not_bend_the_pitch() {
+        for (burst, block) in [(10, 10), (40, 10), (100, 10), (200, 20), (300, 20), (100, 100), (150, 75)] {
+            let (_, out) = on_a_phone(burst, block);
+            let start = out.iter().position(|v| v.abs() > 0.2).unwrap();
+            for (i, part) in out[start..].as_chunks::<12_000>().0.iter().enumerate() {
+                let hz = pitch(part, 48_000.0);
+                assert!((980.0..1021.0).contains(&hz), "{burst}/{block} ms, quarter {i}: {hz} Hz");
+                assert!(longest_quiet(part) < 20, "{burst}/{block} ms: a gap in quarter {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn sound_that_ran_out_gets_more_in_hand_but_a_pause_does_not() {
+        let deliver = |s: &mut Stream, now: f64| s.feed(&vec![0; 2 * TARGET as usize], now);
+        let drain = |s: &mut Stream, now: f64| {
+            for _ in 0..20 {
+                s.play(&mut [[0.0; 2]; 441], RATE, now);
+            }
+        };
+        let mut s = Stream::default();
+        deliver(&mut s, 0.0);
+        drain(&mut s, 0.1);
+        deliver(&mut s, 5.0);
+        assert_eq!(s.target, TARGET, "the game was paused");
+        drain(&mut s, 5.1);
+        deliver(&mut s, 5.15);
+        assert_eq!(s.target, TARGET + MORE);
+        s.stop();
+        deliver(&mut s, 5.2);
+        assert_eq!(s.target, TARGET + MORE, "stopped on purpose");
     }
 
     /// Between two samples of a high tone is that tone and nothing else.
@@ -580,7 +684,7 @@ mod tests {
         let (mut s, mut out) = run(1.0, RATE, |_| 1.0);
         s.stop();
         let mut rest = [[0.0; 2]; 4800];
-        s.play(&mut rest, RATE);
+        s.play(&mut rest, RATE, 1.0);
         out.extend(rest.map(|f| f[0]));
         let jump = out.windows(2).map(|w| (w[1] - w[0]).abs());
         // At 44,100 Hz the tone changes by about 0.064 per sample.
@@ -591,7 +695,7 @@ mod tests {
     #[test]
     fn stereo_feed_preserves_channels_and_stop_discards_pending() {
         let mut s = Stream::default();
-        s.feed(&[123, -456, 789, -321]);
+        s.feed(&[123, -456, 789, -321], 0.0);
         assert_eq!(s.queue.pop_front(), Some([123, -456]));
         assert_eq!(s.queue.front(), Some(&[789, -321]));
         s.stop();
@@ -601,7 +705,7 @@ mod tests {
     #[test]
     fn a_held_up_player_does_not_lag_behind_for_good() {
         let mut s = Stream::default();
-        s.feed(&vec![0; 2 * 48_000]);
+        s.feed(&vec![0; 2 * 48_000], 0.0);
         assert_eq!(s.queue.len(), TARGET as usize);
     }
 }
