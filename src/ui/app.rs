@@ -698,7 +698,7 @@ impl App {
         draw::text(fb, 6, y, &text, color::TEXT, 1);
     }
 
-    /// "Game - ezgb 0.1.0" while one is loaded.
+    /// "Game - ezgb 1.0.0" while one is loaded.
     fn title(&self) -> String {
         let app = format!("ezgb {}", env!("CARGO_PKG_VERSION"));
         match self.rom_path.as_ref().and_then(|p| p.file_stem()) {

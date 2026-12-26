@@ -18,17 +18,18 @@ bring the games: ezgb does not come with any.
   freeze the game at any moment, and Android carries on where you left off.
 - **Cheats.** Takes GameShark (`01FF16D0`) and Game Genie (`0A1-B9F`) codes,
   and CodeBreaker codes (`82001234:0063`) for Game Boy Advance games.
-- **Rewinds.** Hold a key to go back up to 15 seconds, on a computer.
+- **Rewinds.** Hold a key to go back up to 15 seconds (on a computer).
 - **Picture filters.** Sharp pixels, smoothed pixel art (Scale2x, xBR), AMD
   FSR 1, an old TV (CRT) or a composite cable (NTSC).
-- **Keyboard, mouse, touch or gamepad.** Xbox, PlayStation, Switch Pro and 8BitDo
-  pads work without setup.
+- **Keyboard, mouse, gamepad or touch.** Xbox, PlayStation, Switch Pro and
+  8BitDo pads work without setup (not on macOS yet).
 
 ## Quick start
 
 ### What you need
 
-- A computer with Windows 10 or 11, Linux, or macOS 11 or newer; or an
+- A computer with Windows 10 or 11, Linux from 2022 or newer (such as Ubuntu
+  22.04 or Debian 12), or macOS 11 or newer; or an
   Android phone with Android 8.0 or newer.
 - A game: a ROM file (`.gb`, `.gbc` or `.gba`, or a `.zip` with one
   inside) of a game you own.
@@ -63,7 +64,7 @@ curl -fsSLO https://github.com/c4lyp5o/ezgb/releases/download/v$VER/$NAME.tar.gz
 curl -fsSLO https://github.com/c4lyp5o/ezgb/releases/download/v$VER/SHA256SUMS
 grep " $NAME.tar.gz\$" SHA256SUMS | sha256sum -c
 tar xzf $NAME.tar.gz
-./$NAME/ezgb --ui
+./$NAME/ezgb
 ```
 
 You should see `ezgb-v….tar.gz: OK`, then the ezgb window.
@@ -82,7 +83,7 @@ curl -fsSLO https://github.com/c4lyp5o/ezgb/releases/download/v$VER/$NAME.tar.gz
 curl -fsSLO https://github.com/c4lyp5o/ezgb/releases/download/v$VER/SHA256SUMS
 grep " $NAME.tar.gz\$" SHA256SUMS | shasum -a 256 -c
 tar xzf $NAME.tar.gz
-./$NAME/ezgb --ui
+./$NAME/ezgb
 ```
 
 You should see `ezgb-v….tar.gz: OK`, then the ezgb window. On macOS, ezgb
@@ -190,7 +191,7 @@ ezgb cannot read encrypted Game Boy Advance codes: GameShark, Action Replay,
 and CodeBreaker lists that start with a `9` code. Look for codes for your
 exact game: a Japanese or European version often needs other ones.
 
-1. Open the menu and choose **Cheats...**, then **Add a code...**.
+1. Open the menu and choose **Cheats**, then **Add a code...**.
 2. Type the code. On Android you can paste it. If a cheat has several codes,
    put a `+` between them.
 3. Give it a name if you like. On a computer, type it after the code:
@@ -216,7 +217,7 @@ Open the menu and choose **Filter**, or press **F2** on a computer.
 | CRT | An old TV: scanlines and a slight glow. |
 | NTSC composite | A composite cable: softer edges with colour fringes. |
 
-On a computer, filters look best at a large **Window size**.
+On a computer, filters look best at **Window size** 1024x896 or larger.
 
 ## Where your files are
 
@@ -266,4 +267,9 @@ accurate ezgb is.
 ## Licence
 
 MIT. See [LICENSE](LICENSE). The FSR 1 and xBR filters are ports of
-MIT-licensed code; their notices are in [THIRD_PARTY.md](THIRD_PARTY.md).
+MIT-licensed code; their notices are in [THIRD_PARTY.md](THIRD_PARTY.md), and
+those of the Rust libraries inside in
+[THIRD_PARTY_CRATES.txt](THIRD_PARTY_CRATES.txt).
+
+Game Boy, Game Boy Color and Game Boy Advance are trademarks of Nintendo. ezgb
+has nothing to do with Nintendo.

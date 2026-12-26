@@ -16,10 +16,10 @@ Build and start the game window:
 
 ```bash
 cargo build --release --features window
-./target/release/ezgb --ui
+./target/release/ezgb
 ```
 
-`--rom my-game.gb --ui` starts a game straight away.
+`ezgb --ui --rom my-game.gb` starts a game straight away.
 
 Sound on Windows goes through WASAPI (`cpal`). On Linux it is piped to
 `pacat`, `pw-cat` or `aplay`, so nothing is linked for it. macOS has no sound
@@ -44,8 +44,7 @@ and a resumed run matches an uninterrupted one byte for byte:
 ```
 
 `--filter xbr --dump-scale 4` writes the picture through a filter.
-`--window` opens a plain game window without menus. `ezgb --help` lists every
-option.
+`--window` opens a plain game window without menus.
 
 `--bios gba_bios.bin` runs a `.gba` game on a real 16 KiB BIOS image instead of
 the built-in replacement (`gba_bios`).
@@ -78,6 +77,30 @@ exists. It names the key file and its passwords, one per line:
 `storeFile=/home/you/keys/upload.jks`, `storePassword=…`, `keyAlias=…`,
 `keyPassword=…`. Without it the APK is signed with your debug key. Git
 ignores both files.
+
+### Command line
+
+| Option | Does |
+| --- | --- |
+| `--rom PATH` | The ROM image (`.gb`, `.gbc` or `.gba`), or a `.zip` holding one |
+| `--frames N` | Frames to emulate (default 60; 0 = until the window is closed) |
+| `--dump PATH` | Write the final frame as an RGB PNG |
+| `--dump-scale N` | Upscale the `--dump` picture 1-8 times (default 1) |
+| `--filter NAME` | Picture filter for `--window` and `--dump`: `nearest`, `scale2x`, `xbr`, `fsr`, `crt` or `ntsc` |
+| `--ui` | Open the launcher with a ROM browser, pause menu and game window. A window build with no arguments opens it too |
+| `--window` | Open the simple picture-only window (needs `--features window`) |
+| `--scale N` | Window integer scale, 1-8 (default 4) |
+| `--fps N` | Frame-rate cap; 59.7275 is the console's real speed, 0 is no cap |
+| `--wav PATH` | Write the sound as a stereo 44,100 Hz WAV |
+| `--save-state PATH` | Write a save state after the last frame |
+| `--load-state PATH` | Load a save state before running (the ROM must match) |
+| `--save-ram PATH` | Write the battery save after the last frame |
+| `--load-ram PATH` | Load a battery save before reset |
+| `--cheat CODE` | Use a cheat code: `01FF16D0`, `0A1-B9F`, or for a `.gba` game `82001234:0063` or `02001234:63`. Can be given again |
+| `--bios PATH` | Run a `.gba` game with this BIOS image (16 KiB) instead of the built-in replacement |
+| `--system SYS` | Force the console: `dmg`, `cgb` or `auto` (default) |
+| `--quiet` | Suppress progress output |
+| `--version`, `-V` | Print the version |
 
 ## Test
 
@@ -116,6 +139,9 @@ The Game Boy Advance's processor has the same: a sample of 900 cases in
 (`cargo test --release --test arm7_sst`).
 
 ## How the code fits together
+
+This is the short version. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has
+what each part promises the others.
 
 `src/` is one crate: the library (`ezgb::…`) and the `ezgb` program.
 
@@ -229,24 +255,24 @@ not model. Games rarely depend on it.
 Frames a second on one core of a small cloud server, without a window. A
 console makes 60.
 
-| Test ROM | Frames | Start of this work | Now |
-| --- | --- | --- | --- |
-| blargg cpu_instrs | 3,000 | 1,554 | 3,571 |
-| blargg dmg_sound | 3,000 | 1,604 | 6,000 |
-| gba-tests shades | 100 | 46 | 3,333 |
-| gba-tests arm | 100 | 50 | 2,500 |
-| gba-tests nes | 100 | 44 | 625 |
+| Test ROM | Frames | Frames a second |
+| --- | --- | --- |
+| blargg cpu_instrs | 3,000 | 3,571 |
+| blargg dmg_sound | 3,000 | 6,000 |
+| gba-tests shades | 100 | 3,333 |
+| gba-tests arm | 100 | 2,500 |
+| gba-tests nes | 100 | 625 |
 
 Six games, their first seconds from power on:
 
-| Game | Frames | Start of this work | Now |
-| --- | --- | --- | --- |
-| Pokémon Red | 3,000 | 1,560 | 9,380 |
-| Pokémon Crystal | 3,000 | 1,270 | 5,660 |
-| Final Fantasy Tactics Advance | 400 | 51 | 548 |
-| Pokémon FireRed | 400 | 60 | 465 |
-| Pokémon Emerald | 400 | 54 | 392 |
-| Super Mario Advance 4 | 400 | 56 | 513 |
+| Game | Frames | Frames a second |
+| --- | --- | --- |
+| Pokémon Red | 3,000 | 9,380 |
+| Pokémon Crystal | 3,000 | 5,660 |
+| Final Fantasy Tactics Advance | 400 | 548 |
+| Pokémon FireRed | 400 | 465 |
+| Pokémon Emerald | 400 | 392 |
+| Super Mario Advance 4 | 400 | 513 |
 
 Test ROMs draw little. The benchmark makes its own programs, with every
 layer, 128 sprites and sound on:

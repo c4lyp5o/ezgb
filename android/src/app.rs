@@ -947,7 +947,7 @@ impl App {
         self.library.min_width = (cw * 3 / 4).min(draw::text_width("x", 2) * 40);
         let rows = (ch.saturating_sub(140) / draw::line_height(2)).clamp(3, 14);
         self.library.draw(&mut self.fb, rows, 2, false);
-        let sub = "Game Boy and Game Boy Advance";
+        let sub = "Game Boy and Game Boy Advance emulator";
         let sw = draw::text_width(sub, 2) as i32;
         let below = top + draw::line_height(big) as i32;
         draw::text(&mut self.fb, (cw as i32 - sw) / 2, below, sub, color::DIM, 2);
